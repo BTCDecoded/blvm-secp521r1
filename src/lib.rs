@@ -7,7 +7,7 @@
 //!
 //! Context-free API, matching [`blvm-secp256k1`](https://docs.rs/blvm-secp256k1).
 //! Verification is variable-time on public data. Signing and secret-key
-//! multiplication use a Montgomery ladder.
+//! multiplication use a Montgomery ladder with complete Jacobian operations.
 //!
 //! ```
 //! use blvm_secp521r1::schnorr;

@@ -1,5 +1,9 @@
 # Contributing to blvm-secp521r1
 
+Thank you for your interest in contributing. For comprehensive guidelines, see the [BLVM Documentation](https://docs.btcdecoded.org/blvm/development/contributing.html).
+
+## Development Setup
+
 ```bash
 cargo test --all-targets
 cargo test --doc

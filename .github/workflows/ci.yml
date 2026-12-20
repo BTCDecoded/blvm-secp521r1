@@ -23,10 +23,22 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     name: Test
     runs-on: [self-hosted, Linux, X64, builds]
+
+    if: |
+      (github.event_name != 'pull_request' || (!contains(github.event.pull_request.title, '[skip ci]') && !contains(github.event.pull_request.title, '[ci skip]') && !contains(github.event.pull_request.title, '[no ci]'))) &&
+      (github.event_name != 'push' ||
+      github.event.head_commit == null ||
+      (!contains(github.event.head_commit.message, '[skip ci]') &&
+       !contains(github.event.head_commit.message, '[ci skip]') &&
+       !contains(github.event.head_commit.message, '[no ci]')))
     steps:
       - uses: actions/checkout@v6
 
@@ -38,6 +50,10 @@ jobs:
 
       - name: Python oracle
         run: python3 --version
+
+      - name: Build
+        if: github.event_name != 'pull_request'
+        run: cargo build --release
 
       - name: Test
         run: cargo test --all-targets
@@ -94,6 +110,23 @@ jobs:
         uses: BTCDecoded/rust-ci/install-rust-toolchain@main
         with:
           toolchain: 1.88.0
+
+      - name: Check for breaking changes (advisory)
+        if: steps.gate.outputs.do_release == 'true'
+        run: |
+          echo "Checking commit messages since last tag for breaking-change hints..."
+          LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "")
+          if [ -n "$LAST_TAG" ]; then
+            COMMIT_RANGE="${LAST_TAG}..HEAD"
+          else
+            COMMIT_RANGE="HEAD~20..HEAD"
+          fi
+          if git log "$COMMIT_RANGE" --pretty=format:"%s" 2>/dev/null | grep -qiE "(breaking|!|major|incompatible)"; then
+            echo "Possible breaking changes in commits — consider a manual major/minor bump if needed"
+            git log "$COMMIT_RANGE" --pretty=format:"  - %s" | grep -iE "(breaking|!|major|incompatible)" || true
+          else
+            echo "No obvious breaking-change markers in commit subjects"
+          fi
 
       - name: Determine version
         if: steps.gate.outputs.do_release == 'true'
