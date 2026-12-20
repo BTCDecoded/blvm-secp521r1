@@ -1,0 +1,37 @@
+[package]
+name = "blvm-secp521r1"
+version = "0.1.0"
+edition = "2024"
+authors = ["Bitcoin Commons Team"]
+description = "Pure Rust NIST P-521 (secp521r1) for Hashstone packed66 Schnorr and Delving x-only Schnorr."
+license = "MIT"
+repository = "https://github.com/BTCDecoded/blvm-secp521r1"
+keywords = ["secp521r1", "p521", "schnorr", "bitcoin", "cryptography"]
+categories = ["cryptography", "algorithms"]
+rust-version = "1.85"
+exclude = ["tests/data/__pycache__/**", "**/*.pyc", "Cargo.toml.orig"]
+
+[lib]
+name = "blvm_secp521r1"
+path = "src/lib.rs"
+
+[dependencies]
+subtle = "2.5"
+zeroize = { version = "1.8", features = ["derive"] }
+sha2 = "0.10"
+sha3 = "0.10"
+
+[dev-dependencies]
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+proptest = "1.4"
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "crypto_ops"
+harness = false
+
+[profile.release]
+lto = false
+codegen-units = 16

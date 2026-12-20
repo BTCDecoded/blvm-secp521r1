@@ -1,0 +1,14 @@
+/target/
+**/__pycache__/
+*.pyc
+# Library crate: lockfile not committed
+Cargo.lock
+# Local-only harnesses (crypto_ops bench is tracked for libsecp parity)
+scripts/
+.cargo/
+
+perf.data
+perf.data.old
+flamegraph.svg
+stacks.folded
+Cargo.toml.orig
