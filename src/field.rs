@@ -1,5 +1,7 @@
 //! Field arithmetic in GF(2^521 − 1), 9×58-bit limbs.
 
+use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
+
 use crate::ELEMENT_SIZE;
 
 pub(crate) const BITS: usize = 521;
@@ -40,6 +42,26 @@ pub(crate) struct FieldElement(pub [u64; LIMBS]);
 pub(crate) const FE_ZERO: FieldElement = FieldElement([0; LIMBS]);
 pub(crate) const FE_ONE: FieldElement = FieldElement([1, 0, 0, 0, 0, 0, 0, 0, 0]);
 
+impl ConstantTimeEq for FieldElement {
+    fn ct_eq(&self, other: &Self) -> Choice {
+        let mut a = *self;
+        let mut b = *other;
+        a.normalize();
+        b.normalize();
+        a.0.ct_eq(&b.0)
+    }
+}
+
+impl ConditionallySelectable for FieldElement {
+    fn conditional_select(a: &Self, b: &Self, choice: Choice) -> Self {
+        let mut out = [0u64; LIMBS];
+        for i in 0..LIMBS {
+            out[i] = u64::conditional_select(&a.0[i], &b.0[i], choice);
+        }
+        FieldElement(out)
+    }
+}
+
 #[inline]
 fn get_bit(be: &[u8], i: usize) -> bool {
     let byte = i / 8;
@@ -68,13 +90,12 @@ impl FieldElement {
     pub(crate) fn normalize(&mut self) {
         self.carry();
         self.carry();
-        let mut is_p = self.0[LIMBS - 1] == TOP_MASK;
+        let mut diff = self.0[LIMBS - 1] ^ TOP_MASK;
         for i in 0..(LIMBS - 1) {
-            is_p &= self.0[i] == LIMB_MASK;
+            diff |= self.0[i] ^ LIMB_MASK;
         }
-        if is_p {
-            *self = FE_ZERO;
-        }
+        let is_p = diff.ct_eq(&0);
+        *self = Self::conditional_select(self, &FE_ZERO, is_p);
     }
 
     #[inline]
@@ -111,13 +132,17 @@ impl FieldElement {
         self
     }
 
-    pub(crate) fn is_zero(mut self) -> bool {
+    pub(crate) fn is_zero(self) -> bool {
+        self.is_zero_choice().into()
+    }
+
+    pub(crate) fn is_zero_choice(mut self) -> Choice {
         self.normalize();
         let mut acc = 0u64;
         for limb in self.0 {
             acc |= limb;
         }
-        acc == 0
+        acc.ct_eq(&0)
     }
 
     pub(crate) fn is_odd(mut self) -> bool {

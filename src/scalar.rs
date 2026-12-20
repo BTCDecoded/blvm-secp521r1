@@ -90,10 +90,14 @@ impl Scalar {
     }
 
     pub fn bit(&self, i: usize) -> bool {
+        self.bit_choice(i).into()
+    }
+
+    pub fn bit_choice(&self, i: usize) -> Choice {
         if i >= 521 {
-            return false;
+            return Choice::from(0);
         }
-        ((self.0[i / 64] >> (i % 64)) & 1) != 0
+        Choice::from(((self.0[i / 64] >> (i % 64)) & 1) as u8)
     }
 
     fn lt_n(self) -> bool {

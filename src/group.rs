@@ -25,27 +25,15 @@ pub(crate) const JAC_INF: Jacobian = Jacobian {
     infinity: true,
 };
 
-impl ConditionallySelectable for FieldElement {
-    fn conditional_select(a: &Self, b: &Self, choice: Choice) -> Self {
-        let mut out = [0u64; 9];
-        for i in 0..9 {
-            out[i] = u64::conditional_select(&a.0[i], &b.0[i], choice);
-        }
-        FieldElement(out)
-    }
-}
-
 impl ConditionallySelectable for Jacobian {
     fn conditional_select(a: &Self, b: &Self, choice: Choice) -> Self {
+        let ai = a.infinity as u8;
+        let bi = b.infinity as u8;
         Jacobian {
             x: FieldElement::conditional_select(&a.x, &b.x, choice),
             y: FieldElement::conditional_select(&a.y, &b.y, choice),
             z: FieldElement::conditional_select(&a.z, &b.z, choice),
-            infinity: if choice.into() {
-                b.infinity
-            } else {
-                a.infinity
-            },
+            infinity: u8::conditional_select(&ai, &bi, choice) != 0,
         }
     }
 }
@@ -60,10 +48,11 @@ impl Jacobian {
         }
     }
 
-    pub(crate) fn double(self) -> Self {
-        if self.infinity {
-            return self;
-        }
+    fn infinity_choice(self) -> Choice {
+        Choice::from(self.infinity as u8) | self.z.is_zero_choice()
+    }
+
+    fn double_inner(self) -> Self {
         let delta = self.z.sqr();
         let gamma = self.y.sqr();
         let beta = self.x.mul(gamma);
@@ -82,21 +71,18 @@ impl Jacobian {
         }
     }
 
-    pub(crate) fn add_affine(self, b: Affine) -> Self {
-        if self.infinity {
-            return Self::from_affine(b);
-        }
+    /// Complete doubling. Infinity stays infinity; the field ops always run.
+    pub(crate) fn double(self) -> Self {
+        let doubled = self.double_inner();
+        Jacobian::conditional_select(&doubled, &self, self.infinity_choice())
+    }
+
+    fn add_affine_inner(self, b: Affine) -> Self {
         let z1z1 = self.z.sqr();
         let u2 = b.x.mul(z1z1);
         let s2 = b.y.mul(self.z.mul(z1z1));
         let h = u2.sub(self.x);
         let r = s2.sub(self.y);
-        if h.is_zero() {
-            if r.is_zero() {
-                return self.double();
-            }
-            return JAC_INF;
-        }
         let hh = h.sqr();
         let hhh = h.mul(hh);
         let v = self.x.mul(hh);
@@ -111,29 +97,48 @@ impl Jacobian {
         }
     }
 
+    /// Complete mixed addition. Always evaluates add, double, and the infinity
+    /// cases, then selects with `subtle`.
+    pub(crate) fn add_affine(self, b: Affine) -> Self {
+        let z1z1 = self.z.sqr();
+        let u2 = b.x.mul(z1z1);
+        let s2 = b.y.mul(self.z.mul(z1z1));
+        let h = u2.sub(self.x);
+        let r = s2.sub(self.y);
+        let h_zero = h.is_zero_choice();
+        let r_zero = r.is_zero_choice();
+        let added = self.add_affine_inner(b);
+        let doubled = self.double();
+        let self_inf = self.infinity_choice();
+        let out = Jacobian::conditional_select(&added, &doubled, h_zero & r_zero);
+        let out = Jacobian::conditional_select(&out, &JAC_INF, h_zero & !r_zero);
+        Jacobian::conditional_select(&out, &Self::from_affine(b), self_inf)
+    }
+
     pub(crate) fn add_jacobian(self, other: Self) -> Self {
-        if self.infinity {
-            return other;
-        }
-        if other.infinity {
-            return self;
-        }
-        match other.to_affine() {
-            Some(aff) => self.add_affine(aff),
-            None => self,
-        }
+        let other_inf = other.infinity_choice();
+        let z = FieldElement::conditional_select(&other.z, &FE_ONE, other_inf);
+        let zinv = z.inverse();
+        let zinv2 = zinv.sqr();
+        let aff = Affine {
+            x: other.x.mul(zinv2),
+            y: other.y.mul(zinv.mul(zinv2)),
+        };
+        let added = self.add_affine(aff);
+        let out = Jacobian::conditional_select(&added, &self, other_inf);
+        Jacobian::conditional_select(&out, &other, self.infinity_choice())
     }
 
     pub(crate) fn to_affine(self) -> Option<Affine> {
-        if self.infinity || self.z.is_zero() {
-            return None;
-        }
-        let zinv = self.z.inverse();
+        let inf = self.infinity_choice();
+        let z = FieldElement::conditional_select(&self.z, &FE_ONE, inf);
+        let zinv = z.inverse();
         let zinv2 = zinv.sqr();
-        Some(Affine {
+        let point = Affine {
             x: self.x.mul(zinv2),
             y: self.y.mul(zinv.mul(zinv2)),
-        })
+        };
+        if bool::from(inf) { None } else { Some(point) }
     }
 }
 
@@ -231,6 +236,43 @@ mod tests {
         let p = lift_x_even(&zero).expect("x=0 lifts");
         assert!(on_curve(p));
         assert!(!p.y.is_odd());
+    }
+
+    #[test]
+    fn complete_add_and_double_cover_infinity_and_inverses() {
+        let g = generator();
+        let inf_plus_g = JAC_INF.add_affine(g).to_affine().unwrap();
+        assert_eq!(inf_plus_g.x.to_bytes(), g.x.to_bytes());
+        assert_eq!(inf_plus_g.y.to_bytes(), g.y.to_bytes());
+        assert!(JAC_INF.double().to_affine().is_none());
+        let two = Jacobian::from_affine(g).double().to_affine().unwrap();
+        let two_add = Jacobian::from_affine(g).add_affine(g).to_affine().unwrap();
+        assert_eq!(two.x.to_bytes(), two_add.x.to_bytes());
+        assert_eq!(two.y.to_bytes(), two_add.y.to_bytes());
+        let sum_jj = Jacobian::from_affine(g)
+            .add_jacobian(Jacobian::from_affine(g))
+            .to_affine()
+            .unwrap();
+        assert_eq!(sum_jj.x.to_bytes(), two.x.to_bytes());
+        assert!(
+            JAC_INF
+                .add_jacobian(Jacobian::from_affine(g))
+                .to_affine()
+                .is_some()
+        );
+        assert!(
+            Jacobian::from_affine(g)
+                .add_jacobian(JAC_INF)
+                .to_affine()
+                .is_some()
+        );
+        let neg = negate_affine(g);
+        assert!(
+            Jacobian::from_affine(g)
+                .add_affine(neg)
+                .to_affine()
+                .is_none()
+        );
     }
 
     #[test]

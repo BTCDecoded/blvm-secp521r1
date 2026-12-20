@@ -37,7 +37,7 @@ pub(crate) fn mul_generator_const(k: &Scalar) -> Option<Affine> {
     let mut r0 = JAC_INF;
     let mut r1 = Jacobian::from_affine(g);
     for i in (0..521).rev() {
-        let bit = Choice::from(u8::from(k.bit(i)));
+        let bit = k.bit_choice(i);
         cmov_jac(&mut r0, &mut r1, bit);
         let sum = r0.add_jacobian(r1);
         let doubled = r0.double();
