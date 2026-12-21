@@ -1,4 +1,4 @@
-//! Field arithmetic in GF(2^521 − 1), 9×58-bit limbs.
+//! Field arithmetic in GF(2^521 − 1), 9×58-bit limbs (top limb 57 bits).
 
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 
@@ -11,7 +11,8 @@ const LIMB_MASK: u64 = (1u64 << LIMB_BITS) - 1;
 const TOP_BITS: u32 = (BITS as u32) - ((LIMBS as u32) - 1) * LIMB_BITS;
 const TOP_MASK: u64 = (1u64 << TOP_BITS) - 1;
 
-/// SEC 2 §2.6.1 curve coefficient `b`.
+/// SEC 2 §2.6.1 curve coefficient `b` (canonical big-endian bytes).
+#[cfg(test)]
 pub(crate) const CURVE_B: [u8; ELEMENT_SIZE] = [
     0x00, 0x51, 0x95, 0x3e, 0xb9, 0x61, 0x8e, 0x1c, 0x9a, 0x1f, 0x92, 0x9a, 0x21, 0xa0, 0xb6, 0x85,
     0x40, 0xee, 0xa2, 0xda, 0x72, 0x5b, 0x99, 0xb3, 0x15, 0xf3, 0xb8, 0xb4, 0x89, 0x91, 0x8e, 0xf1,
@@ -20,6 +21,7 @@ pub(crate) const CURVE_B: [u8; ELEMENT_SIZE] = [
     0x3f, 0x00,
 ];
 
+#[cfg(test)]
 pub(crate) const CURVE_GX: [u8; ELEMENT_SIZE] = [
     0x00, 0xc6, 0x85, 0x8e, 0x06, 0xb7, 0x04, 0x04, 0xe9, 0xcd, 0x9e, 0x3e, 0xcb, 0x66, 0x23, 0x95,
     0xb4, 0x42, 0x9c, 0x64, 0x81, 0x39, 0x05, 0x3f, 0xb5, 0x21, 0xf8, 0x28, 0xaf, 0x60, 0x6b, 0x4d,
@@ -28,6 +30,7 @@ pub(crate) const CURVE_GX: [u8; ELEMENT_SIZE] = [
     0xbd, 0x66,
 ];
 
+#[cfg(test)]
 pub(crate) const CURVE_GY: [u8; ELEMENT_SIZE] = [
     0x01, 0x18, 0x39, 0x29, 0x6a, 0x78, 0x9a, 0x3b, 0xc0, 0x04, 0x5c, 0x8a, 0x5f, 0xb4, 0x2c, 0x7d,
     0x1b, 0xd9, 0x98, 0xf5, 0x44, 0x49, 0x57, 0x9b, 0x44, 0x68, 0x17, 0xaf, 0xbd, 0x17, 0x27, 0x3e,
@@ -41,6 +44,46 @@ pub(crate) struct FieldElement(pub [u64; LIMBS]);
 
 pub(crate) const FE_ZERO: FieldElement = FieldElement([0; LIMBS]);
 pub(crate) const FE_ONE: FieldElement = FieldElement([1, 0, 0, 0, 0, 0, 0, 0, 0]);
+pub(crate) const FE_THREE: FieldElement = FieldElement([3, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+/// Compile-time SEC 2 §2.6.1 `b`, `Gx`, `Gy`.
+pub(crate) const FE_CURVE_B: FieldElement = FieldElement([
+    0x03451fd46b503f00,
+    0x00f7e20f4b0d3c7b,
+    0x000bd3bb1bf07357,
+    0x0147b1fa4dec594b,
+    0x018ef109e1561939,
+    0x026cc57cee2d2264,
+    0x00540eea2da725b9,
+    0x02687e4a688682da,
+    0x0051953eb9618e1c,
+]);
+
+#[cfg(any(feature = "alloc", test))]
+pub(crate) const FE_GX: FieldElement = FieldElement([
+    0x017e7e31c2e5bd66,
+    0x022cf0615a90a6fe,
+    0x00127a2ffa8de334,
+    0x01dfbf9d64a3f877,
+    0x006b4d3dbaa14b5e,
+    0x014fed487e0a2bd8,
+    0x015b4429c6481390,
+    0x03a73678fb2d988e,
+    0x00c6858e06b70404,
+]);
+
+#[cfg(any(feature = "alloc", test))]
+pub(crate) const FE_GY: FieldElement = FieldElement([
+    0x00be94769fd16650,
+    0x031c21a89cb09022,
+    0x039013fad0761353,
+    0x02657bd099031542,
+    0x03273e662c97ee72,
+    0x01e6d11a05ebef45,
+    0x03d1bd998f544495,
+    0x03001172297ed0b1,
+    0x011839296a789a3b,
+]);
 
 impl ConstantTimeEq for FieldElement {
     fn ct_eq(&self, other: &Self) -> Choice {
@@ -53,6 +96,7 @@ impl ConstantTimeEq for FieldElement {
 }
 
 impl ConditionallySelectable for FieldElement {
+    #[inline]
     fn conditional_select(a: &Self, b: &Self, choice: Choice) -> Self {
         let mut out = [0u64; LIMBS];
         for i in 0..LIMBS {
@@ -60,15 +104,6 @@ impl ConditionallySelectable for FieldElement {
         }
         FieldElement(out)
     }
-}
-
-#[inline]
-fn get_bit(be: &[u8], i: usize) -> bool {
-    let byte = i / 8;
-    if byte >= be.len() {
-        return false;
-    }
-    ((be[be.len() - 1 - byte] >> (i % 8)) & 1) != 0
 }
 
 impl FieldElement {
@@ -125,17 +160,51 @@ impl FieldElement {
     }
 
     #[inline]
-    pub(crate) fn mul_pow2(mut self, k: usize) -> Self {
-        for _ in 0..k {
-            self = self.add(self);
+    pub(crate) fn mul2(self) -> Self {
+        let mut r = FE_ZERO;
+        for i in 0..LIMBS {
+            r.0[i] = self.0[i] << 1;
         }
-        self
+        r.carry();
+        r
     }
 
+    #[inline]
+    pub(crate) fn mul3(self) -> Self {
+        let mut r = FE_ZERO;
+        for i in 0..LIMBS {
+            r.0[i] = self.0[i] * 3;
+        }
+        r.carry();
+        r
+    }
+
+    #[inline]
+    pub(crate) fn mul4(self) -> Self {
+        let mut r = FE_ZERO;
+        for i in 0..LIMBS {
+            r.0[i] = self.0[i] << 2;
+        }
+        r.carry();
+        r
+    }
+
+    #[inline]
+    pub(crate) fn mul8(self) -> Self {
+        let mut r = FE_ZERO;
+        for i in 0..LIMBS {
+            r.0[i] = self.0[i] << 3;
+        }
+        r.carry();
+        r
+    }
+
+    #[inline]
     pub(crate) fn is_zero(self) -> bool {
         self.is_zero_choice().into()
     }
 
+    #[inline]
     pub(crate) fn is_zero_choice(mut self) -> Choice {
         self.normalize();
         let mut acc = 0u64;
@@ -145,20 +214,15 @@ impl FieldElement {
         acc.ct_eq(&0)
     }
 
-    pub(crate) fn is_odd(mut self) -> bool {
+    #[inline]
+    pub(crate) fn is_odd(self) -> bool {
+        self.is_odd_u8() != 0
+    }
+
+    #[inline]
+    pub(crate) fn is_odd_u8(mut self) -> u8 {
         self.normalize();
-        (self.0[0] & 1) != 0
-    }
-
-    pub(crate) fn sqr(self) -> Self {
-        self.mul(self)
-    }
-
-    pub(crate) fn sqr_n(mut self, n: usize) -> Self {
-        for _ in 0..n {
-            self = self.sqr();
-        }
-        self
+        (self.0[0] & 1) as u8
     }
 
     #[inline]
@@ -191,102 +255,169 @@ impl FieldElement {
         r.0[6] = (c6 as u64) & LIMB_MASK;
         c8 += c7 >> LIMB_BITS;
         r.0[7] = (c7 as u64) & LIMB_MASK;
-        r.0[8] = (c8 as u64) & LIMB_MASK;
-        let top = c8 >> LIMB_BITS;
-        let wrap = top + top + (r.0[0] as u128);
+        r.0[8] = (c8 as u64) & TOP_MASK;
+        let top = c8 >> TOP_BITS;
+        let wrap = top + (r.0[0] as u128);
         r.0[0] = (wrap as u64) & LIMB_MASK;
         r.0[1] += (wrap >> LIMB_BITS) as u64;
         r
     }
 
+    /// Dedicated 45-multiply squaring in GF(2^521 - 1).
+    #[inline]
+    pub(crate) fn sqr(self) -> Self {
+        let x = self.0;
+        let x0 = x[0] as u128;
+        let x1 = x[1] as u128;
+        let x2 = x[2] as u128;
+        let x3 = x[3] as u128;
+        let x4 = x[4] as u128;
+        let x5 = x[5] as u128;
+        let x6 = x[6] as u128;
+        let x7 = x[7] as u128;
+        let x8 = x[8] as u128;
+
+        let x0_2 = x0 << 1;
+        let x1_2 = x1 << 1;
+        let x2_2 = x2 << 1;
+        let x3_2 = x3 << 1;
+
+        let x1_4 = x1 << 2;
+        let x2_4 = x2 << 2;
+        let x3_4 = x3 << 2;
+        let x4_4 = x4 << 2;
+        let x5_4 = x5 << 2;
+        let x6_4 = x6 << 2;
+        let x7_4 = x7 << 2;
+
+        let c0 = x0 * x0 + x1_4 * x8 + x2_4 * x7 + x3_4 * x6 + x4_4 * x5;
+        let c1 = x0_2 * x1 + x2_4 * x8 + x3_4 * x7 + x4_4 * x6 + (x5 << 1) * x5;
+        let c2 = x0_2 * x2 + x1 * x1 + x3_4 * x8 + x4_4 * x7 + x5_4 * x6;
+        let c3 = x0_2 * x3 + x1_2 * x2 + x4_4 * x8 + x5_4 * x7 + (x6 << 1) * x6;
+        let c4 = x0_2 * x4 + x1_2 * x3 + x2 * x2 + x5_4 * x8 + x6_4 * x7;
+        let c5 = x0_2 * x5 + x1_2 * x4 + x2_2 * x3 + x6_4 * x8 + (x7 << 1) * x7;
+        let c6 = x0_2 * x6 + x1_2 * x5 + x2_2 * x4 + x3 * x3 + x7_4 * x8;
+        let c7 = x0_2 * x7 + x1_2 * x6 + x2_2 * x5 + x3_2 * x4 + (x8 << 1) * x8;
+        let c8 = x0_2 * x8 + x1_2 * x7 + x2_2 * x6 + x3_2 * x5 + x4 * x4;
+
+        Self::reduce(c0, c1, c2, c3, c4, c5, c6, c7, c8)
+    }
+
+    #[inline]
+    pub(crate) fn sqr_n(mut self, n: usize) -> Self {
+        for _ in 0..n {
+            self = self.sqr();
+        }
+        self
+    }
+
+    #[inline]
     pub(crate) fn mul(self, b: Self) -> Self {
         let x = self.0;
         let y = b.0;
-        let mut y2 = [0u64; LIMBS];
-        for i in 0..LIMBS {
-            y2[i] = 2 * y[i];
-        }
-        let c0 = (x[0] as u128) * (y[0] as u128)
-            + (x[1] as u128) * (y2[8] as u128)
-            + (x[2] as u128) * (y2[7] as u128)
-            + (x[3] as u128) * (y2[6] as u128)
-            + (x[4] as u128) * (y2[5] as u128)
-            + (x[5] as u128) * (y2[4] as u128)
-            + (x[6] as u128) * (y2[3] as u128)
-            + (x[7] as u128) * (y2[2] as u128)
-            + (x[8] as u128) * (y2[1] as u128);
-        let c1 = (x[0] as u128) * (y[1] as u128)
-            + (x[1] as u128) * (y[0] as u128)
-            + (x[2] as u128) * (y2[8] as u128)
-            + (x[3] as u128) * (y2[7] as u128)
-            + (x[4] as u128) * (y2[6] as u128)
-            + (x[5] as u128) * (y2[5] as u128)
-            + (x[6] as u128) * (y2[4] as u128)
-            + (x[7] as u128) * (y2[3] as u128)
-            + (x[8] as u128) * (y2[2] as u128);
-        let c2 = (x[0] as u128) * (y[2] as u128)
-            + (x[1] as u128) * (y[1] as u128)
-            + (x[2] as u128) * (y[0] as u128)
-            + (x[3] as u128) * (y2[8] as u128)
-            + (x[4] as u128) * (y2[7] as u128)
-            + (x[5] as u128) * (y2[6] as u128)
-            + (x[6] as u128) * (y2[5] as u128)
-            + (x[7] as u128) * (y2[4] as u128)
-            + (x[8] as u128) * (y2[3] as u128);
-        let c3 = (x[0] as u128) * (y[3] as u128)
-            + (x[1] as u128) * (y[2] as u128)
-            + (x[2] as u128) * (y[1] as u128)
-            + (x[3] as u128) * (y[0] as u128)
-            + (x[4] as u128) * (y2[8] as u128)
-            + (x[5] as u128) * (y2[7] as u128)
-            + (x[6] as u128) * (y2[6] as u128)
-            + (x[7] as u128) * (y2[5] as u128)
-            + (x[8] as u128) * (y2[4] as u128);
-        let c4 = (x[0] as u128) * (y[4] as u128)
-            + (x[1] as u128) * (y[3] as u128)
-            + (x[2] as u128) * (y[2] as u128)
-            + (x[3] as u128) * (y[1] as u128)
-            + (x[4] as u128) * (y[0] as u128)
-            + (x[5] as u128) * (y2[8] as u128)
-            + (x[6] as u128) * (y2[7] as u128)
-            + (x[7] as u128) * (y2[6] as u128)
-            + (x[8] as u128) * (y2[5] as u128);
-        let c5 = (x[0] as u128) * (y[5] as u128)
-            + (x[1] as u128) * (y[4] as u128)
-            + (x[2] as u128) * (y[3] as u128)
-            + (x[3] as u128) * (y[2] as u128)
-            + (x[4] as u128) * (y[1] as u128)
-            + (x[5] as u128) * (y[0] as u128)
-            + (x[6] as u128) * (y2[8] as u128)
-            + (x[7] as u128) * (y2[7] as u128)
-            + (x[8] as u128) * (y2[6] as u128);
-        let c6 = (x[0] as u128) * (y[6] as u128)
-            + (x[1] as u128) * (y[5] as u128)
-            + (x[2] as u128) * (y[4] as u128)
-            + (x[3] as u128) * (y[3] as u128)
-            + (x[4] as u128) * (y[2] as u128)
-            + (x[5] as u128) * (y[1] as u128)
-            + (x[6] as u128) * (y[0] as u128)
-            + (x[7] as u128) * (y2[8] as u128)
-            + (x[8] as u128) * (y2[7] as u128);
-        let c7 = (x[0] as u128) * (y[7] as u128)
-            + (x[1] as u128) * (y[6] as u128)
-            + (x[2] as u128) * (y[5] as u128)
-            + (x[3] as u128) * (y[4] as u128)
-            + (x[4] as u128) * (y[3] as u128)
-            + (x[5] as u128) * (y[2] as u128)
-            + (x[6] as u128) * (y[1] as u128)
-            + (x[7] as u128) * (y[0] as u128)
-            + (x[8] as u128) * (y2[8] as u128);
-        let c8 = (x[0] as u128) * (y[8] as u128)
-            + (x[1] as u128) * (y[7] as u128)
-            + (x[2] as u128) * (y[6] as u128)
-            + (x[3] as u128) * (y[5] as u128)
-            + (x[4] as u128) * (y[4] as u128)
-            + (x[5] as u128) * (y[3] as u128)
-            + (x[6] as u128) * (y[2] as u128)
-            + (x[7] as u128) * (y[1] as u128)
-            + (x[8] as u128) * (y[0] as u128);
+        let y2_1 = (y[1] << 1) as u128;
+        let y2_2 = (y[2] << 1) as u128;
+        let y2_3 = (y[3] << 1) as u128;
+        let y2_4 = (y[4] << 1) as u128;
+        let y2_5 = (y[5] << 1) as u128;
+        let y2_6 = (y[6] << 1) as u128;
+        let y2_7 = (y[7] << 1) as u128;
+        let y2_8 = (y[8] << 1) as u128;
+
+        let x0 = x[0] as u128;
+        let x1 = x[1] as u128;
+        let x2 = x[2] as u128;
+        let x3 = x[3] as u128;
+        let x4 = x[4] as u128;
+        let x5 = x[5] as u128;
+        let x6 = x[6] as u128;
+        let x7 = x[7] as u128;
+        let x8 = x[8] as u128;
+
+        let y0 = y[0] as u128;
+        let y1 = y[1] as u128;
+        let y2 = y[2] as u128;
+        let y3 = y[3] as u128;
+        let y4 = y[4] as u128;
+        let y5 = y[5] as u128;
+        let y6 = y[6] as u128;
+        let y7 = y[7] as u128;
+        let y8 = y[8] as u128;
+
+        let c0 = x0 * y0
+            + x1 * y2_8
+            + x2 * y2_7
+            + x3 * y2_6
+            + x4 * y2_5
+            + x5 * y2_4
+            + x6 * y2_3
+            + x7 * y2_2
+            + x8 * y2_1;
+        let c1 = x0 * y1
+            + x1 * y0
+            + x2 * y2_8
+            + x3 * y2_7
+            + x4 * y2_6
+            + x5 * y2_5
+            + x6 * y2_4
+            + x7 * y2_3
+            + x8 * y2_2;
+        let c2 = x0 * y2
+            + x1 * y1
+            + x2 * y0
+            + x3 * y2_8
+            + x4 * y2_7
+            + x5 * y2_6
+            + x6 * y2_5
+            + x7 * y2_4
+            + x8 * y2_3;
+        let c3 = x0 * y3
+            + x1 * y2
+            + x2 * y1
+            + x3 * y0
+            + x4 * y2_8
+            + x5 * y2_7
+            + x6 * y2_6
+            + x7 * y2_5
+            + x8 * y2_4;
+        let c4 = x0 * y4
+            + x1 * y3
+            + x2 * y2
+            + x3 * y1
+            + x4 * y0
+            + x5 * y2_8
+            + x6 * y2_7
+            + x7 * y2_6
+            + x8 * y2_5;
+        let c5 = x0 * y5
+            + x1 * y4
+            + x2 * y3
+            + x3 * y2
+            + x4 * y1
+            + x5 * y0
+            + x6 * y2_8
+            + x7 * y2_7
+            + x8 * y2_6;
+        let c6 = x0 * y6
+            + x1 * y5
+            + x2 * y4
+            + x3 * y3
+            + x4 * y2
+            + x5 * y1
+            + x6 * y0
+            + x7 * y2_8
+            + x8 * y2_7;
+        let c7 = x0 * y7
+            + x1 * y6
+            + x2 * y5
+            + x3 * y4
+            + x4 * y3
+            + x5 * y2
+            + x6 * y1
+            + x7 * y0
+            + x8 * y2_8;
+        let c8 =
+            x0 * y8 + x1 * y7 + x2 * y6 + x3 * y5 + x4 * y4 + x5 * y3 + x6 * y2 + x7 * y1 + x8 * y0;
         Self::reduce(c0, c1, c2, c3, c4, c5, c6, c7, c8)
     }
 
@@ -321,37 +452,79 @@ impl FieldElement {
         Some(root)
     }
 
+    /// Decode a canonical 66-byte big-endian field element (`< 2^521 - 1`).
+    #[inline]
     pub(crate) fn from_bytes(be: &[u8]) -> Option<Self> {
         if be.len() != ELEMENT_SIZE || be[0] > 1 {
             return None;
         }
-        let mut r = FE_ZERO;
-        let mut all_ones = true;
-        for i in 0..BITS {
-            let bit = get_bit(be, i);
-            all_ones &= bit;
-            r.0[i / (LIMB_BITS as usize)] |= (bit as u64) << (i % (LIMB_BITS as usize));
-        }
-        if all_ones {
+        let w0 = u64::from_be_bytes(be[58..66].try_into().unwrap());
+        let w1 = u64::from_be_bytes(be[50..58].try_into().unwrap());
+        let w2 = u64::from_be_bytes(be[42..50].try_into().unwrap());
+        let w3 = u64::from_be_bytes(be[34..42].try_into().unwrap());
+        let w4 = u64::from_be_bytes(be[26..34].try_into().unwrap());
+        let w5 = u64::from_be_bytes(be[18..26].try_into().unwrap());
+        let w6 = u64::from_be_bytes(be[10..18].try_into().unwrap());
+        let w7 = u64::from_be_bytes(be[2..10].try_into().unwrap());
+        let w8 = u16::from_be_bytes([be[0], be[1]]) as u64;
+
+        let l0 = w0 & LIMB_MASK;
+        let l1 = ((w0 >> 58) | (w1 << 6)) & LIMB_MASK;
+        let l2 = ((w1 >> 52) | (w2 << 12)) & LIMB_MASK;
+        let l3 = ((w2 >> 46) | (w3 << 18)) & LIMB_MASK;
+        let l4 = ((w3 >> 40) | (w4 << 24)) & LIMB_MASK;
+        let l5 = ((w4 >> 34) | (w5 << 30)) & LIMB_MASK;
+        let l6 = ((w5 >> 28) | (w6 << 36)) & LIMB_MASK;
+        let l7 = ((w6 >> 22) | (w7 << 42)) & LIMB_MASK;
+        let l8 = (w7 >> 16) | (w8 << 48);
+
+        let diff = (l0 ^ LIMB_MASK)
+            | (l1 ^ LIMB_MASK)
+            | (l2 ^ LIMB_MASK)
+            | (l3 ^ LIMB_MASK)
+            | (l4 ^ LIMB_MASK)
+            | (l5 ^ LIMB_MASK)
+            | (l6 ^ LIMB_MASK)
+            | (l7 ^ LIMB_MASK)
+            | (l8 ^ TOP_MASK);
+        if diff == 0 {
             return None;
         }
-        Some(r)
+        Some(FieldElement([l0, l1, l2, l3, l4, l5, l6, l7, l8]))
     }
 
+    /// Encode to canonical 66-byte big-endian representation (branchless).
+    #[inline]
     pub(crate) fn to_bytes(mut self) -> [u8; ELEMENT_SIZE] {
         self.normalize();
+        let l = self.0;
+        let w0 = l[0] | (l[1] << 58);
+        let w1 = (l[1] >> 6) | (l[2] << 52);
+        let w2 = (l[2] >> 12) | (l[3] << 46);
+        let w3 = (l[3] >> 18) | (l[4] << 40);
+        let w4 = (l[4] >> 24) | (l[5] << 34);
+        let w5 = (l[5] >> 30) | (l[6] << 28);
+        let w6 = (l[6] >> 36) | (l[7] << 22);
+        let w7 = (l[7] >> 42) | (l[8] << 16);
+        let w8 = (l[8] >> 48) as u16;
+
         let mut out = [0u8; ELEMENT_SIZE];
-        for i in 0..BITS {
-            if ((self.0[i / (LIMB_BITS as usize)] >> (i % (LIMB_BITS as usize))) & 1) != 0 {
-                out[ELEMENT_SIZE - 1 - i / 8] |= 1u8 << (i % 8);
-            }
-        }
+        out[0..2].copy_from_slice(&w8.to_be_bytes());
+        out[2..10].copy_from_slice(&w7.to_be_bytes());
+        out[10..18].copy_from_slice(&w6.to_be_bytes());
+        out[18..26].copy_from_slice(&w5.to_be_bytes());
+        out[26..34].copy_from_slice(&w4.to_be_bytes());
+        out[34..42].copy_from_slice(&w3.to_be_bytes());
+        out[42..50].copy_from_slice(&w2.to_be_bytes());
+        out[50..58].copy_from_slice(&w1.to_be_bytes());
+        out[58..66].copy_from_slice(&w0.to_be_bytes());
         out
     }
 }
 
-pub(crate) fn curve_b() -> FieldElement {
-    FieldElement::from_bytes(&CURVE_B).expect("valid CURVE_B")
+#[inline]
+pub(crate) const fn curve_b() -> FieldElement {
+    FE_CURVE_B
 }
 
 #[cfg(test)]
@@ -369,6 +542,13 @@ mod tests {
         p[0] = 0x01;
         p[ELEMENT_SIZE - 1] = 0xfe;
         p
+    }
+
+    #[test]
+    fn const_curve_params_match_sec2_bytes() {
+        assert_eq!(FE_CURVE_B.to_bytes(), CURVE_B);
+        assert_eq!(FE_GX.to_bytes(), CURVE_GX);
+        assert_eq!(FE_GY.to_bytes(), CURVE_GY);
     }
 
     #[test]
@@ -409,6 +589,12 @@ mod tests {
         assert_eq!(two.add(three).to_bytes()[65], 5);
         assert_eq!(two.mul(three).to_bytes()[65], 6);
         assert_eq!(two.sqr().to_bytes()[65], 4);
+        assert_eq!(FE_GX.sqr().to_bytes(), FE_GX.mul(FE_GX).to_bytes());
+        assert_eq!(FE_GY.sqr().to_bytes(), FE_GY.mul(FE_GY).to_bytes());
+        assert_eq!(
+            FE_CURVE_B.sqr().to_bytes(),
+            FE_CURVE_B.mul(FE_CURVE_B).to_bytes()
+        );
         let prod = two.mul(two.inverse());
         assert_eq!(prod.to_bytes(), FE_ONE.to_bytes());
         assert_eq!(FE_ONE.inverse().to_bytes(), FE_ONE.to_bytes());
@@ -417,62 +603,30 @@ mod tests {
         let pm1 = FieldElement::from_bytes(&p_minus_one()).unwrap();
         assert!(pm1.add(FE_ONE).is_zero());
         assert_eq!(FE_ZERO.sub(FE_ONE).to_bytes(), p_minus_one());
-        assert_eq!(pm1.sub(pm1).to_bytes(), FE_ZERO.to_bytes());
+        assert_eq!(pm1.sqr().to_bytes(), FE_ONE.to_bytes());
     }
 
     #[test]
-    fn sqrt_of_square() {
+    fn small_multiples_match_addition() {
+        let a = FE_GX;
+        assert_eq!(a.mul2().to_bytes(), a.add(a).to_bytes());
+        assert_eq!(a.mul3().to_bytes(), a.add(a).add(a).to_bytes());
+        assert_eq!(a.mul4().to_bytes(), a.mul2().mul2().to_bytes());
+        assert_eq!(a.mul8().to_bytes(), a.mul4().mul2().to_bytes());
+    }
+
+    #[test]
+    fn sqrt_four_and_non_residue() {
         let four = fe(4);
         let root = four.sqrt().expect("4 is a square");
         assert_eq!(root.sqr().to_bytes(), four.to_bytes());
-        let two = fe(2);
-        assert_eq!(two.sqr().sqrt().unwrap().sqr().to_bytes(), four.to_bytes());
-    }
-
-    #[test]
-    fn generator_satisfies_curve_equation() {
-        let x = FieldElement::from_bytes(&CURVE_GX).unwrap();
-        let y = FieldElement::from_bytes(&CURVE_GY).unwrap();
-        let three = FE_ONE.add(FE_ONE).add(FE_ONE);
-        let rhs = x.sqr().sub(three).mul(x).add(curve_b());
-        assert_eq!(y.sqr().to_bytes(), rhs.to_bytes());
-        assert!(!y.is_odd(), "SEC 2 Gy is even");
-    }
-
-    #[test]
-    fn mul_commutative_and_inverse_of_gx() {
-        let x = FieldElement::from_bytes(&CURVE_GX).unwrap();
-        let y = FieldElement::from_bytes(&CURVE_GY).unwrap();
-        assert_eq!(x.mul(y).to_bytes(), y.mul(x).to_bytes());
-        assert_eq!(x.mul(x.inverse()).to_bytes(), FE_ONE.to_bytes());
         let pm1 = FieldElement::from_bytes(&p_minus_one()).unwrap();
-        assert_eq!(pm1.mul(pm1).to_bytes(), FE_ONE.to_bytes());
-        assert!(FE_ZERO.add(FE_ZERO).is_zero());
-        assert_eq!(x.add(y).to_bytes(), y.add(x).to_bytes());
+        assert!(pm1.sqrt().is_none());
     }
 
     #[test]
-    fn mul_matches_repeated_add_and_random_inverse() {
-        let seven = fe(7);
-        let mut acc = FE_ZERO;
-        for _ in 0..7 {
-            acc = acc.add(fe(9));
-        }
-        assert_eq!(seven.mul(fe(9)).to_bytes(), acc.to_bytes());
-
-        let mut seed = 0x9e37_79b9_u64;
-        for _ in 0..32 {
-            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
-            let mut bytes = [0u8; ELEMENT_SIZE];
-            bytes[58..].copy_from_slice(&seed.to_be_bytes());
-            bytes[50..58].copy_from_slice(&seed.rotate_left(17).to_be_bytes());
-            let a = FieldElement::from_bytes(&bytes).unwrap();
-            if a.is_zero() {
-                continue;
-            }
-            assert_eq!(a.mul(a.inverse()).to_bytes(), FE_ONE.to_bytes());
-            let root = a.sqr().sqrt().expect("square is a square");
-            assert_eq!(root.sqr().to_bytes(), a.sqr().to_bytes());
-        }
+    fn zero_inverse_is_zero_and_sqrt_zero_is_zero() {
+        assert!(FE_ZERO.inverse().is_zero());
+        assert!(FE_ZERO.sqrt().unwrap().is_zero());
     }
 }

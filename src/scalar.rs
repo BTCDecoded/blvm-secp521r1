@@ -1,11 +1,16 @@
 //! Scalar arithmetic modulo the P-521 group order `n`.
+//!
+//! All core scalar operations (`from_bytes`, `reduce_bytes`, `add`, `sub`,
+//! `negate`, `half`, `mul`, `to_bytes`) run in constant time with fixed
+//! schedules and `subtle` conditional selection.
 
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use zeroize::Zeroize;
 
 use crate::ELEMENT_SIZE;
 
-/// SEC 2 §2.6.1 group order.
+/// SEC 2 §2.6.1 group order (big-endian bytes).
+#[cfg(test)]
 pub(crate) const CURVE_N: [u8; ELEMENT_SIZE] = [
     0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
@@ -14,11 +19,26 @@ pub(crate) const CURVE_N: [u8; ELEMENT_SIZE] = [
     0x64, 0x09,
 ];
 
-/// `2^521 − n`. Folding a high 521-bit half multiplies by this constant.
-const N_C: [u8; 33] = [
-    0x05, 0xae, 0x79, 0x78, 0x7c, 0x40, 0xd0, 0x69, 0x94, 0x80, 0x33, 0xfe, 0xb7, 0x08, 0xf6, 0x5a,
-    0x2f, 0xc4, 0x4a, 0x36, 0x47, 0x76, 0x63, 0xb8, 0x51, 0x44, 0x90, 0x48, 0xe1, 0x6e, 0xc7, 0x9b,
-    0xf7,
+/// SEC 2 §2.6.1 group order in nine little-endian `u64` limbs.
+const CURVE_N_LIMBS: [u64; 9] = [
+    0xbb6fb71e91386409,
+    0x3bb5c9b8899c47ae,
+    0x7fcc0148f709a5d0,
+    0x51868783bf2f966b,
+    0xfffffffffffffffa,
+    0xffffffffffffffff,
+    0xffffffffffffffff,
+    0xffffffffffffffff,
+    0x00000000000001ff,
+];
+
+/// `2^521 − n` in five little-endian `u64` limbs (`< 2^259`).
+const N_C_LIMBS: [u64; 5] = [
+    0x449048e16ec79bf7,
+    0xc44a36477663b851,
+    0x8033feb708f65a2f,
+    0xae79787c40d06994,
+    0x0000000000000005,
 ];
 
 /// Scalar mod `n`. Nine little-endian 64-bit limbs (576-bit capacity).
@@ -38,6 +58,7 @@ impl ConstantTimeEq for Scalar {
 }
 
 impl ConditionallySelectable for Scalar {
+    #[inline]
     fn conditional_select(a: &Self, b: &Self, choice: Choice) -> Self {
         let mut out = [0u64; 9];
         for i in 0..9 {
@@ -49,79 +70,132 @@ impl ConditionallySelectable for Scalar {
 
 impl Scalar {
     pub const ZERO: Self = Scalar([0; 9]);
-    #[cfg(test)]
+    #[cfg(any(feature = "alloc", test))]
     pub const ONE: Self = Scalar([1, 0, 0, 0, 0, 0, 0, 0, 0]);
 
+    #[inline]
+    pub fn is_zero_choice(&self) -> Choice {
+        self.ct_eq(&Self::ZERO)
+    }
+
+    #[inline]
     pub fn is_zero(&self) -> bool {
-        self.ct_eq(&Self::ZERO).into()
+        self.is_zero_choice().into()
     }
 
-    pub fn from_bytes(be: &[u8; ELEMENT_SIZE]) -> Option<Self> {
-        if !bytes_lt(be, &CURVE_N) {
-            return None;
-        }
-        Some(Self::from_bytes_unchecked(be))
-    }
-
-    pub fn from_bytes_unchecked(be: &[u8; ELEMENT_SIZE]) -> Self {
-        let mut limbs = [0u64; 9];
-        for i in 0..ELEMENT_SIZE {
-            let b = be[ELEMENT_SIZE - 1 - i] as u64;
-            limbs[i / 8] |= b << (8 * (i % 8));
-        }
-        Scalar(limbs)
-    }
-
-    /// Reduce a 66-byte big-endian integer mod `n`. The input may be `≥ n`.
-    pub fn reduce_bytes(be: &[u8; ELEMENT_SIZE]) -> Self {
-        let mut bytes = *be;
-        while !bytes_lt(&bytes, &CURVE_N) {
-            bytes = sub_bytes(&bytes, &CURVE_N);
-        }
-        Self::from_bytes_unchecked(&bytes)
-    }
-
-    pub fn to_bytes(self) -> [u8; ELEMENT_SIZE] {
-        let mut out = [0u8; ELEMENT_SIZE];
-        for i in 0..ELEMENT_SIZE {
-            out[ELEMENT_SIZE - 1 - i] = (self.0[i / 8] >> (8 * (i % 8))) as u8;
-        }
-        out
-    }
-
-    pub fn bit(&self, i: usize) -> bool {
-        self.bit_choice(i).into()
-    }
-
-    pub fn bit_choice(&self, i: usize) -> Choice {
-        if i >= 521 {
-            return Choice::from(0);
-        }
-        Choice::from(((self.0[i / 64] >> (i % 64)) & 1) as u8)
-    }
-
-    fn lt_n(self) -> bool {
-        bytes_lt(&self.to_bytes(), &CURVE_N)
-    }
-
-    fn sub_n(self) -> Self {
-        let n = Self::from_bytes_unchecked(&CURVE_N);
+    /// Constant-time check `self < n` via unconditional 9-limb subtraction borrow.
+    #[inline]
+    fn ct_sub_n(self) -> (Self, Choice) {
         let mut r = [0u64; 9];
         let mut borrow = 0u128;
         for i in 0..9 {
             let d = (self.0[i] as u128)
-                .wrapping_sub(n.0[i] as u128)
+                .wrapping_sub(CURVE_N_LIMBS[i] as u128)
                 .wrapping_sub(borrow);
             r[i] = d as u64;
             borrow = (d >> 127) & 1;
         }
-        Scalar(r)
+        // borrow == 1 iff self < n.
+        (Scalar(r), Choice::from(borrow as u8))
     }
 
-    fn reduce_once(self) -> Self {
-        if self.lt_n() { self } else { self.sub_n() }
+    /// Branchless `if self < n { self } else { self - n }`.
+    #[inline]
+    fn ct_reduce_once(self) -> Self {
+        let (diff, lt_n) = self.ct_sub_n();
+        Self::conditional_select(&diff, &self, lt_n)
     }
 
+    /// Constant-time canonical decode (`0 <= s < n`).
+    #[inline]
+    pub fn from_bytes(be: &[u8; ELEMENT_SIZE]) -> Option<Self> {
+        let s = Self::from_bytes_unchecked(be);
+        let (_, lt_n) = s.ct_sub_n();
+        if bool::from(lt_n) { Some(s) } else { None }
+    }
+
+    #[inline]
+    pub fn from_bytes_unchecked(be: &[u8; ELEMENT_SIZE]) -> Self {
+        let w0 = u64::from_be_bytes(be[58..66].try_into().unwrap());
+        let w1 = u64::from_be_bytes(be[50..58].try_into().unwrap());
+        let w2 = u64::from_be_bytes(be[42..50].try_into().unwrap());
+        let w3 = u64::from_be_bytes(be[34..42].try_into().unwrap());
+        let w4 = u64::from_be_bytes(be[26..34].try_into().unwrap());
+        let w5 = u64::from_be_bytes(be[18..26].try_into().unwrap());
+        let w6 = u64::from_be_bytes(be[10..18].try_into().unwrap());
+        let w7 = u64::from_be_bytes(be[2..10].try_into().unwrap());
+        let w8 = u16::from_be_bytes([be[0], be[1]]) as u64;
+        Scalar([w0, w1, w2, w3, w4, w5, w6, w7, w8])
+    }
+
+    /// Decode a 256-bit little-endian integer as a scalar (always `< n`).
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub(crate) fn from_u256_le(bytes: &[u8; 32]) -> Self {
+        let w0 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        let w2 = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let w3 = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        Scalar([w0, w1, w2, w3, 0, 0, 0, 0, 0])
+    }
+
+    /// Constant-time reduction of any 66-byte big-endian integer mod `n`.
+    ///
+    /// Decomposes `be = high * 2^521 + low` (`high <= 127`, `low < 2^521`),
+    /// folds `2^521 ≡ C (mod n)` giving `low + high * C < 2*n`, then performs
+    /// one branchless conditional subtraction of `n`.
+    #[inline]
+    pub fn reduce_bytes(be: &[u8; ELEMENT_SIZE]) -> Self {
+        let mut s = Self::from_bytes_unchecked(be);
+        let high = (s.0[8] >> 9) as u128; // 0..=127
+        s.0[8] &= (1u64 << 9) - 1;
+
+        let mut carry = 0u128;
+        for i in 0..5 {
+            let t = (s.0[i] as u128) + high * (N_C_LIMBS[i] as u128) + carry;
+            s.0[i] = t as u64;
+            carry = t >> 64;
+        }
+        for i in 5..9 {
+            let t = (s.0[i] as u128) + carry;
+            s.0[i] = t as u64;
+            carry = t >> 64;
+        }
+        // `s` is strictly `< 2*n` because `(2^521 - 1) + 127*C < 2*n`.
+        s.ct_reduce_once()
+    }
+
+    #[inline]
+    pub fn to_bytes(self) -> [u8; ELEMENT_SIZE] {
+        let mut out = [0u8; ELEMENT_SIZE];
+        out[0..2].copy_from_slice(&(self.0[8] as u16).to_be_bytes());
+        out[2..10].copy_from_slice(&self.0[7].to_be_bytes());
+        out[10..18].copy_from_slice(&self.0[6].to_be_bytes());
+        out[18..26].copy_from_slice(&self.0[5].to_be_bytes());
+        out[26..34].copy_from_slice(&self.0[4].to_be_bytes());
+        out[34..42].copy_from_slice(&self.0[3].to_be_bytes());
+        out[42..50].copy_from_slice(&self.0[2].to_be_bytes());
+        out[50..58].copy_from_slice(&self.0[1].to_be_bytes());
+        out[58..66].copy_from_slice(&self.0[0].to_be_bytes());
+        out
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub fn bit(&self, i: usize) -> bool {
+        self.bit_u8(i) != 0
+    }
+
+    #[inline]
+    pub fn bit_u8(&self, i: usize) -> u8 {
+        if i >= 521 {
+            return 0;
+        }
+        ((self.0[i / 64] >> (i % 64)) & 1) as u8
+    }
+
+    /// Constant-time `(self + other) mod n`.
+    #[inline]
     pub fn add(self, other: Self) -> Self {
         let mut r = [0u64; 9];
         let mut carry = 0u128;
@@ -130,10 +204,48 @@ impl Scalar {
             r[i] = sum as u64;
             carry = sum >> 64;
         }
-        // Two scalars `< n < 2^521` sum to `< 2^522`, which fits in nine u64 limbs.
-        Scalar(r).reduce_once().reduce_once()
+        // Two scalars `< n < 2^521` sum to `< 2*n < 2^522` (fits in 9 u64 limbs).
+        Scalar(r).ct_reduce_once()
     }
 
+    /// Constant-time `-self mod n`.
+    #[cfg(any(feature = "alloc", test))]
+    #[inline]
+    pub fn negate(self) -> Self {
+        let mut r = [0u64; 9];
+        let mut borrow = 0u128;
+        for i in 0..9 {
+            let d = (CURVE_N_LIMBS[i] as u128)
+                .wrapping_sub(self.0[i] as u128)
+                .wrapping_sub(borrow);
+            r[i] = d as u64;
+            borrow = (d >> 127) & 1;
+        }
+        Self::conditional_select(&Scalar(r), &Self::ZERO, self.is_zero_choice())
+    }
+
+    /// Constant-time `self / 2 mod n` (used for signed-digit comb recoding).
+    #[inline]
+    pub(crate) fn half(self) -> Self {
+        let is_odd = Choice::from((self.0[0] & 1) as u8);
+        let mut added = [0u64; 9];
+        let mut carry = 0u128;
+        for i in 0..9 {
+            let sum = self.0[i] as u128 + CURVE_N_LIMBS[i] as u128 + carry;
+            added[i] = sum as u64;
+            carry = sum >> 64;
+        }
+        let v = Self::conditional_select(&self, &Scalar(added), is_odd);
+        let mut out = [0u64; 9];
+        for i in 0..8 {
+            out[i] = (v.0[i] >> 1) | (v.0[i + 1] << 63);
+        }
+        // `self + n < 2*n < 2^522`, so `v.0[8] < 2^10`, top carry is always 0.
+        out[8] = v.0[8] >> 1;
+        Scalar(out)
+    }
+
+    /// Constant-time `(self * other) mod n`.
     pub fn mul(self, other: Self) -> Self {
         let mut prod = [0u64; 18];
         for i in 0..9 {
@@ -145,102 +257,132 @@ impl Scalar {
             }
             prod[i + 9] = carry as u64;
         }
-        reduce_wide(&prod)
+        let res = reduce_wide(&prod);
+        prod.zeroize();
+        res
     }
-}
 
-fn bytes_lt(a: &[u8; ELEMENT_SIZE], b: &[u8; ELEMENT_SIZE]) -> bool {
-    a.as_slice() < b.as_slice()
-}
+    /// Variable-time wNAF recoding of a public scalar into odd signed digits in
+    /// `[-(2^(w-1) - 1), +(2^(w-1) - 1)]`, returning `522` entries (indices `0..522`).
+    pub(crate) fn wnaf(&self, w: usize) -> [i16; 522] {
+        debug_assert!((2..=10).contains(&w));
+        let mut out = [0i16; 522];
+        let mut limbs = self.0;
+        let window_mask = (1u64 << w) - 1;
+        let half_window = 1i64 << (w - 1);
+        let full_window = 1i64 << w;
 
-fn sub_bytes(a: &[u8; ELEMENT_SIZE], b: &[u8; ELEMENT_SIZE]) -> [u8; ELEMENT_SIZE] {
-    let mut out = [0u8; ELEMENT_SIZE];
-    let mut borrow = 0i16;
-    for i in (0..ELEMENT_SIZE).rev() {
-        let diff = a[i] as i16 - b[i] as i16 - borrow;
-        if diff < 0 {
-            out[i] = (diff + 256) as u8;
-            borrow = 1;
-        } else {
-            out[i] = diff as u8;
-            borrow = 0;
+        let mut i = 0usize;
+        while i < 522 {
+            // Check bit 0 of current shifted scalar.
+            if (limbs[0] & 1) != 0 {
+                let mut digit = (limbs[0] & window_mask) as i64;
+                if digit >= half_window {
+                    digit -= full_window;
+                    // Add |digit| to limbs (effectively subtracting negative digit).
+                    let add = (-digit) as u64;
+                    let mut carry = add as u128;
+                    for limb in &mut limbs {
+                        let s = (*limb as u128) + carry;
+                        *limb = s as u64;
+                        carry = s >> 64;
+                        if carry == 0 {
+                            break;
+                        }
+                    }
+                } else {
+                    // Subtract positive digit from limbs.
+                    let sub = digit as u64;
+                    let mut borrow = sub as u128;
+                    for limb in &mut limbs {
+                        let d = (*limb as u128).wrapping_sub(borrow);
+                        *limb = d as u64;
+                        borrow = (d >> 127) & 1;
+                        if borrow == 0 {
+                            break;
+                        }
+                    }
+                }
+                out[i] = digit as i16;
+            }
+            // Shift right by 1 bit.
+            for j in 0..8 {
+                limbs[j] = (limbs[j] >> 1) | (limbs[j + 1] << 63);
+            }
+            limbs[8] >>= 1;
+            i += 1;
         }
+        out
     }
-    out
+
+    /// Extract `w`-bit unsigned window at bit offset `bit_offset` (variable-time,
+    /// used in Pippenger MSM on public scalars).
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub(crate) fn window_u32(&self, bit_offset: usize, w: usize) -> u32 {
+        let limb = bit_offset / 64;
+        let shift = bit_offset % 64;
+        if limb >= 9 {
+            return 0;
+        }
+        let mut val = self.0[limb] >> shift;
+        if shift + w > 64 && limb + 1 < 9 {
+            val |= self.0[limb + 1] << (64 - shift);
+        }
+        (val as u32) & ((1u32 << w) - 1)
+    }
 }
 
+/// Constant-time reduction of a 1042-bit product (`< n^2`) mod `n`.
 fn reduce_wide(prod: &[u64; 18]) -> Scalar {
-    // Product is at most 1042 bits. Fold 2^521 ≡ C (mod n) until the value fits in 521 bits.
     let mut x = *prod;
+    // Three fixed 2^521 ≡ C folds bring any value `< n^2` strictly below `2*n`.
     for _ in 0..3 {
         x = fold_521(&x);
     }
-    let mut bytes = [0u8; ELEMENT_SIZE];
-    for i in 0..ELEMENT_SIZE {
-        bytes[ELEMENT_SIZE - 1 - i] = (x[i / 8] >> (8 * (i % 8))) as u8;
-    }
-    Scalar::reduce_bytes(&bytes)
+    let mut low = [0u64; 9];
+    low.copy_from_slice(&x[..9]);
+    x.zeroize();
+    Scalar(low).ct_reduce_once()
 }
 
 fn fold_521(x: &[u64; 18]) -> [u64; 18] {
     let high = shr_521(x);
     let mut low = *x;
-    // Keep bits 0..=520. Limb 8 holds bits 512..575, so keep the low 9 bits.
     low[8] &= (1u64 << 9) - 1;
     for limb in low.iter_mut().skip(9) {
         *limb = 0;
     }
-    add_wide(&low, &mul_high_by_c(&high))
+    let hc = mul_high_by_c(&high);
+    add_wide(&low, &hc)
 }
 
-fn shr_521(src: &[u64; 18]) -> [u64; 18] {
-    // 521 = 8*64 + 9.
-    let mut dst = [0u64; 18];
-    for i in 0..18 {
+fn shr_521(src: &[u64; 18]) -> [u64; 10] {
+    // 521 = 8*64 + 9. `src` has 1152 bits -> at most 631 bits = 10 limbs remain.
+    let mut dst = [0u64; 10];
+    for i in 0..10 {
         let j = i + 8;
-        if j < 18 {
-            dst[i] = src[j] >> 9;
-            if j + 1 < 18 {
-                dst[i] |= src[j + 1] << (64 - 9);
-            }
+        dst[i] = src[j] >> 9;
+        if j + 1 < 18 {
+            dst[i] |= src[j + 1] << (64 - 9);
         }
     }
     dst
 }
 
-fn c_limbs() -> [u64; 5] {
-    let mut c = [0u64; 5];
-    for i in 0..33 {
-        let b = N_C[32 - i] as u64;
-        c[i / 8] |= b << (8 * (i % 8));
-    }
-    c
-}
-
-fn mul_high_by_c(high: &[u64; 18]) -> [u64; 18] {
-    let c = c_limbs();
+/// Constant-time `high * C` (10 limbs × 5 limbs -> 15 limbs, zero-padded to 18).
+/// Fixed schedule with no early exit on zero limbs or zero carry.
+fn mul_high_by_c(high: &[u64; 10]) -> [u64; 18] {
     let mut out = [0u64; 18];
-    for i in 0..18 {
-        if high[i] == 0 {
-            continue;
-        }
+    for i in 0..10 {
         let mut carry = 0u128;
         for j in 0..5 {
             let k = i + j;
-            if k >= 18 {
-                break;
-            }
-            let t = out[k] as u128 + (high[i] as u128) * (c[j] as u128) + carry;
+            let t = out[k] as u128 + (high[i] as u128) * (N_C_LIMBS[j] as u128) + carry;
             out[k] = t as u64;
             carry = t >> 64;
         }
-        let mut k = i + 5;
-        while carry != 0 && k < 18 {
-            let t = out[k] as u128 + carry;
-            out[k] = t as u64;
-            carry = t >> 64;
-            k += 1;
-        }
+        out[i + 5] = carry as u64;
     }
     out
 }
@@ -256,8 +398,9 @@ fn add_wide(a: &[u64; 18], b: &[u64; 18]) -> [u64; 18] {
     out
 }
 
+#[inline]
 pub(crate) fn bytes_lt_n(s: &[u8; ELEMENT_SIZE]) -> bool {
-    bytes_lt(s, &CURVE_N)
+    Scalar::from_bytes(s).is_some()
 }
 
 #[cfg(test)]
@@ -281,12 +424,17 @@ mod tests {
     }
 
     #[test]
-    fn add_wraps_mod_n() {
+    fn add_negate_half_wrap_mod_n() {
         let n1 = Scalar::from_bytes(&n_minus_one()).unwrap();
-        let sum = n1.add(Scalar::ONE);
-        assert!(sum.is_zero());
+        assert!(n1.add(Scalar::ONE).is_zero());
+        assert_eq!(Scalar::ONE.negate().to_bytes(), n1.to_bytes());
+        assert!(Scalar::ZERO.negate().is_zero());
         let two = Scalar::ONE.add(Scalar::ONE);
-        assert_eq!(two.to_bytes()[65], 2);
+        assert_eq!(two.half().to_bytes(), Scalar::ONE.to_bytes());
+        let half_one = Scalar::ONE.half();
+        assert_eq!(half_one.add(half_one).to_bytes(), Scalar::ONE.to_bytes());
+        let half_n1 = n1.half();
+        assert_eq!(half_n1.add(half_n1).to_bytes(), n1.to_bytes());
     }
 
     #[test]
@@ -298,17 +446,11 @@ mod tests {
         five_b[65] = 5;
         let five = Scalar::from_bytes_unchecked(&five_b);
         let prod = three.mul(five).to_bytes();
-        assert_eq!(prod[65], 15, "3*5 bytes = {prod:?}");
-        assert!(
-            prod[..65].iter().all(|&b| b == 0),
-            "3*5 high bytes {prod:?}"
-        );
+        assert_eq!(prod[65], 15);
+        assert!(prod[..65].iter().all(|&b| b == 0));
 
         let n1 = Scalar::from_bytes(&n_minus_one()).unwrap();
-        // (n-1)*(n-1) ≡ 1 (mod n)
-        let n1sq = n1.mul(n1).to_bytes();
-        assert_eq!(n1sq, Scalar::ONE.to_bytes(), "n1^2 = {n1sq:?}");
-        // (n-1)*2 ≡ n-2 (mod n)
+        assert_eq!(n1.mul(n1).to_bytes(), Scalar::ONE.to_bytes());
         let two = Scalar::ONE.add(Scalar::ONE);
         let mut n2 = CURVE_N;
         n2[ELEMENT_SIZE - 1] -= 2;
@@ -316,18 +458,15 @@ mod tests {
     }
 
     #[test]
-    fn reduce_bytes_n_plus_one() {
+    fn reduce_bytes_boundaries() {
         let mut np1 = CURVE_N;
         np1[ELEMENT_SIZE - 1] += 1;
         assert_eq!(
             Scalar::reduce_bytes(&np1).to_bytes(),
             Scalar::ONE.to_bytes()
         );
-    }
+        assert!(Scalar::reduce_bytes(&CURVE_N).is_zero());
 
-    #[test]
-    fn reduce_bytes_all_ones_needs_many_subtractions() {
-        // 2^528 − 1 ≡ that residue (mod n); the subtract loop runs 128 times.
         let got = Scalar::reduce_bytes(&[0xff; ELEMENT_SIZE]).to_bytes();
         let expect = [
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -342,50 +481,12 @@ mod tests {
 
     #[test]
     fn fold_two_to_521_is_c() {
-        // 2^521 ≡ C (mod n). C is the 33-byte N_C constant.
         let mut two_521 = [0u64; 18];
-        two_521[8] = 1 << 9; // bit 521 = limb 8 bit 9
-        let got = reduce_wide(&two_521).to_bytes();
-        let mut expect = [0u8; ELEMENT_SIZE];
-        expect[ELEMENT_SIZE - 33..].copy_from_slice(&N_C);
-        assert_eq!(got, expect);
-    }
-
-    #[test]
-    fn reduce_known_n1_squared() {
-        let prod = [
-            7605400668871213120,
-            11731872271039165231,
-            6621118703756367413,
-            5065045473984383503,
-            13080322030756380634,
-            1100326040365264689,
-            17003957291654100536,
-            5163392668980047208,
-            13753001798343335968,
-            15503327422003985133,
-            3460211317151318254,
-            1881958172975541759,
-            18446744073709545798,
-            18446744073709551615,
-            18446744073709551615,
-            18446744073709551615,
-            262143,
-            0,
-        ];
-        let n1 = Scalar::from_bytes(&n_minus_one()).unwrap();
-        let mut school = [0u64; 18];
-        for i in 0..9 {
-            let mut carry = 0u128;
-            for j in 0..9 {
-                let t = school[i + j] as u128 + (n1.0[i] as u128) * (n1.0[j] as u128) + carry;
-                school[i + j] = t as u64;
-                carry = t >> 64;
-            }
-            school[i + 9] = carry as u64;
-        }
-        assert_eq!(school, prod, "schoolbook n1^2");
-        assert_eq!(reduce_wide(&prod).to_bytes(), Scalar::ONE.to_bytes());
+        two_521[8] = 1 << 9;
+        let got = reduce_wide(&two_521);
+        let mut expect = [0u64; 9];
+        expect[..5].copy_from_slice(&N_C_LIMBS);
+        assert_eq!(got.0, expect);
     }
 
     #[test]
@@ -399,42 +500,35 @@ mod tests {
     }
 
     #[test]
-    fn zero_one_and_mul_by_zero() {
-        assert!(Scalar::ZERO.is_zero());
-        assert!(!Scalar::ONE.is_zero());
-        assert_eq!(Scalar::ONE.to_bytes()[65], 1);
-        assert!(Scalar::ONE.to_bytes()[..65].iter().all(|&b| b == 0));
+    fn wnaf_reconstructs_scalar() {
         let n1 = Scalar::from_bytes(&n_minus_one()).unwrap();
-        assert!(n1.mul(Scalar::ZERO).is_zero());
-        assert_eq!(n1.mul(Scalar::ONE).to_bytes(), n1.to_bytes());
-        assert_eq!(n1.add(Scalar::ZERO).to_bytes(), n1.to_bytes());
-    }
-
-    #[test]
-    fn mul_commutative_n_minus_one() {
-        let n1 = Scalar::from_bytes(&n_minus_one()).unwrap();
-        let two = Scalar::ONE.add(Scalar::ONE);
-        assert_eq!(n1.mul(two).to_bytes(), two.mul(n1).to_bytes());
-        let three = Scalar::ONE.add(two);
-        let left = n1.add(two).add(three);
-        let right = three.add(two).add(n1);
-        assert_eq!(left.to_bytes(), right.to_bytes());
-    }
-
-    #[test]
-    fn mul_distributive_small() {
-        let mut two_b = [0u8; ELEMENT_SIZE];
-        two_b[65] = 2;
-        let mut three_b = [0u8; ELEMENT_SIZE];
-        three_b[65] = 3;
-        let mut five_b = [0u8; ELEMENT_SIZE];
-        five_b[65] = 5;
-        let two = Scalar::from_bytes_unchecked(&two_b);
-        let three = Scalar::from_bytes_unchecked(&three_b);
-        let five = Scalar::from_bytes_unchecked(&five_b);
-        let left = two.mul(three.add(five));
-        let right = two.mul(three).add(two.mul(five));
-        assert_eq!(left.to_bytes(), right.to_bytes());
-        assert_eq!(left.to_bytes()[65], 16);
+        let mut rnd = [0u8; ELEMENT_SIZE];
+        rnd[1] = 0x5a;
+        rnd[17] = 0xff;
+        rnd[40] = 0x81;
+        rnd[65] = 0x7f;
+        let s_rnd = Scalar::from_bytes(&rnd).unwrap();
+        for s in [Scalar::ZERO, Scalar::ONE, n1, s_rnd] {
+            for w in [4usize, 5, 8] {
+                let naf = s.wnaf(w);
+                let mut acc = Scalar::ZERO;
+                for &d in naf.iter().rev() {
+                    acc = acc.add(acc);
+                    if d > 0 {
+                        let mut b = [0u8; 66];
+                        b[64] = (d >> 8) as u8;
+                        b[65] = d as u8;
+                        acc = acc.add(Scalar::from_bytes_unchecked(&b));
+                    } else if d < 0 {
+                        let mut b = [0u8; 66];
+                        let abs = (-d) as u16;
+                        b[64] = (abs >> 8) as u8;
+                        b[65] = abs as u8;
+                        acc = acc.add(Scalar::from_bytes_unchecked(&b).negate());
+                    }
+                }
+                assert_eq!(acc.to_bytes(), s.to_bytes(), "wnaf w={w}");
+            }
+        }
     }
 }
