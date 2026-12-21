@@ -9,7 +9,7 @@
 //!     --test-threads=1 --include-ignored --nocapture
 //! ```
 
-use blvm_secp521r1::schnorr;
+use blvm_secp521r1::{ecdh, schnorr};
 use sha2::{Digest, Sha512};
 
 fn key_from_seed(seed: u64) -> Option<[u8; 66]> {
@@ -95,7 +95,7 @@ const THRESHOLD: f64 = 4.5;
 fn dudect<I, F: Fn(&I)>(inputs0: &[I], inputs1: &[I], n_each: usize, f: &F) -> (f64, f64, f64) {
     let mut times0: Vec<i64> = Vec::with_capacity(n_each);
     let mut times1: Vec<i64> = Vec::with_capacity(n_each);
-    for i in 0..50 {
+    for i in 0..80 {
         f(std::hint::black_box(&inputs0[i % inputs0.len()]));
         f(std::hint::black_box(&inputs1[i % inputs1.len()]));
     }
@@ -172,7 +172,7 @@ fn collect_small_keys(n: usize) -> Vec<[u8; 66]> {
 #[test]
 #[ignore = "needs isolated CPU; run with --include-ignored --nocapture --test-threads=1"]
 fn ct_timing_pubkey_from_secret_two_pools() {
-    const N: usize = 400;
+    const N: usize = 600;
     let pool_a = collect_keys(1, N);
     let pool_b = collect_keys(1_000_000, N);
     let (t, m0, m1) = dudect(&pool_a, &pool_b, N, &|sk| {
@@ -184,8 +184,21 @@ fn ct_timing_pubkey_from_secret_two_pools() {
 
 #[test]
 #[ignore = "needs isolated CPU; run with --include-ignored --nocapture --test-threads=1"]
+fn ct_timing_pubkey_small_vs_full_width() {
+    const N: usize = 600;
+    let pool_small = collect_small_keys(N);
+    let pool_full = collect_keys(1, N);
+    let (t, m0, m1) = dudect(&pool_small, &pool_full, N, &|sk| {
+        std::hint::black_box(schnorr::pubkey_from_secret(sk));
+    });
+    println!("ct_timing_pubkey_small_vs_full | t={t:.2} small={m0:.1} full={m1:.1} cycles");
+    assert_welch_timing_ok("ct_timing_pubkey small vs full-width", t, m0, m1);
+}
+
+#[test]
+#[ignore = "needs isolated CPU; run with --include-ignored --nocapture --test-threads=1"]
 fn ct_timing_sign_two_pools() {
-    const N: usize = 200;
+    const N: usize = 300;
     let pool_a = collect_keys(3, N);
     let pool_b = collect_keys(2_000_000, N);
     let aux = [0u8; 32];
@@ -198,13 +211,28 @@ fn ct_timing_sign_two_pools() {
 
 #[test]
 #[ignore = "needs isolated CPU; run with --include-ignored --nocapture --test-threads=1"]
-fn ct_timing_pubkey_small_vs_full_width() {
-    const N: usize = 80;
+fn ct_timing_sign_small_vs_full_width() {
+    const N: usize = 300;
     let pool_small = collect_small_keys(N);
-    let pool_full = collect_keys(1, N);
+    let pool_full = collect_keys(7, N);
+    let aux = [0u8; 32];
     let (t, m0, m1) = dudect(&pool_small, &pool_full, N, &|sk| {
-        std::hint::black_box(schnorr::pubkey_from_secret(sk));
+        std::hint::black_box(schnorr::sign(b"ct-timing-small", sk, &aux));
     });
-    println!("ct_timing_pubkey_small_vs_full | t={t:.2} small={m0:.1} full={m1:.1} cycles");
-    assert_welch_timing_ok("ct_timing_pubkey small vs full-width", t, m0, m1);
+    println!("ct_timing_sign_small_vs_full | t={t:.2} small={m0:.1} full={m1:.1} cycles");
+    assert_welch_timing_ok("ct_timing_sign small vs full-width", t, m0, m1);
+}
+
+#[test]
+#[ignore = "needs isolated CPU; run with --include-ignored --nocapture --test-threads=1"]
+fn ct_timing_ecdh_small_vs_full_width() {
+    const N: usize = 300;
+    let pool_small = collect_small_keys(N);
+    let pool_full = collect_keys(11, N);
+    let peer_pk = schnorr::pubkey_from_secret(&key_from_seed(999).unwrap()).unwrap();
+    let (t, m0, m1) = dudect(&pool_small, &pool_full, N, &|sk| {
+        std::hint::black_box(ecdh::shared_secret_x(sk, &peer_pk));
+    });
+    println!("ct_timing_ecdh_small_vs_full | t={t:.2} small={m0:.1} full={m1:.1} cycles");
+    assert_welch_timing_ok("ct_timing_ecdh small vs full-width", t, m0, m1);
 }

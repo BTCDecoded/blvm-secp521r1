@@ -1,13 +1,18 @@
-//! Pure Rust NIST P-521 (`secp521r1`).
+//! Pure Rust, `#![no_std]`, `#![forbid(unsafe_code)]` NIST P-521 (`secp521r1`).
 //!
 //! Two Schnorr schemes share this curve. They do not verify each other's signatures.
 //!
 //! - [`schnorr`]: Hashstone / `bip-p521-schnorr` packed66, SHAKE256 `libp521/v4`.
 //! - [`delving`]: SHRINCSnet x-only keys, SHA-512 `"P521Schnorr/challenge"`.
+//! - [`ecdh`]: Constant-time SEC 1 §3.3.1 Diffie-Hellman key agreement.
+//! - [`encoding`]: `packed66` and SEC 1 compressed/uncompressed conversions.
 //!
 //! Context-free API, matching [`blvm-secp256k1`](https://docs.rs/blvm-secp256k1).
-//! Verification is variable-time on public data. Signing and secret-key
-//! multiplication use a Montgomery ladder with complete Jacobian operations.
+//! Verification operates in variable time on public data (with Straus wNAF,
+//! prepared [`schnorr::Verifier`] / [`delving::Verifier`], and Pippenger batch
+//! verification). All secret-key and secret-nonce paths run in constant time
+//! using complete Renes–Costello–Batina projective arithmetic, fixed-schedule
+//! scalar reduction, and full-table `subtle` scans.
 //!
 //! ```
 //! use blvm_secp521r1::schnorr;
@@ -19,10 +24,15 @@
 //! assert!(!blvm_secp521r1::delving::verify(b"msg", &sig, &pk));
 //! ```
 
-#![deny(unsafe_code)]
+#![no_std]
+#![forbid(unsafe_code)]
 #![allow(clippy::needless_range_loop)]
 
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
 pub mod delving;
+pub mod ecdh;
 pub mod encoding;
 pub mod schnorr;
 
@@ -31,6 +41,7 @@ mod field;
 mod group;
 mod hash;
 mod scalar;
+mod tables;
 
 /// Size of a P-521 field element, coordinate, scalar, packed66 point, or x-only key.
 pub const ELEMENT_SIZE: usize = 66;
@@ -48,7 +59,7 @@ mod ecmult_tests {
     use super::scalar::Scalar;
 
     #[test]
-    fn ladder_matches_vartime_generator_mul() {
+    fn comb_matches_vartime_generator_mul() {
         let mut one = [0u8; 66];
         one[65] = 1;
         let k1 = Scalar::from_bytes(&one).unwrap();

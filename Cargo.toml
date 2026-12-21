@@ -7,19 +7,24 @@ description = "Pure Rust NIST P-521 (secp521r1) for Hashstone packed66 Schnorr a
 license = "MIT"
 repository = "https://github.com/BTCDecoded/blvm-secp521r1"
 keywords = ["secp521r1", "p521", "schnorr", "bitcoin", "cryptography"]
-categories = ["cryptography", "algorithms"]
+categories = ["cryptography", "algorithms", "no-std"]
 rust-version = "1.85"
 exclude = ["tests/data/__pycache__/**", "**/*.pyc", "Cargo.toml.orig"]
+
+[features]
+default = ["std"]
+alloc = ["zeroize/alloc"]
+std = ["alloc", "sha2/std", "sha3/std"]
 
 [lib]
 name = "blvm_secp521r1"
 path = "src/lib.rs"
 
 [dependencies]
-subtle = "2.5"
-zeroize = { version = "1.8", features = ["derive"] }
-sha2 = "0.10"
-sha3 = "0.10"
+subtle = { version = "2.5", default-features = false }
+zeroize = { version = "1.8", default-features = false, features = ["derive"] }
+sha2 = { version = "0.10", default-features = false }
+sha3 = { version = "0.10", default-features = false }
 
 [dev-dependencies]
 hex = "0.4"

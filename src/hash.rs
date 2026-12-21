@@ -1,4 +1,7 @@
 //! Hashstone `libp521/v4` SHAKE256 transcripts and Delving SHA-512 tagged hashes.
+//!
+//! Streaming zero-allocation implementation: secret nonce inputs are fed
+//! directly into the sponge without copying onto the heap.
 
 use sha2::{Digest, Sha512};
 use sha3::digest::{ExtendableOutput, XofReader};
@@ -6,23 +9,22 @@ use sha3::digest::{ExtendableOutput, XofReader};
 use crate::ELEMENT_SIZE;
 use crate::scalar::Scalar;
 
-fn frame(out: &mut Vec<u8>, data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u64).to_be_bytes());
-    out.extend_from_slice(data);
+#[inline]
+fn update_framed(hasher: &mut sha3::Shake256, data: &[u8]) {
+    sha3::digest::Update::update(hasher, &(data.len() as u64).to_be_bytes());
+    sha3::digest::Update::update(hasher, data);
 }
 
 /// First 66 bytes of SHAKE256 over the `libp521/v4` framed transcript.
 pub fn shake256_expand(tag: &[u8], parts: &[&[u8]]) -> [u8; ELEMENT_SIZE] {
-    let mut transcript = Vec::with_capacity(128 + parts.iter().map(|p| p.len() + 8).sum::<usize>());
-    frame(&mut transcript, b"libp521/v4");
-    frame(&mut transcript, b"SHAKE256");
-    frame(&mut transcript, tag);
-    transcript.extend_from_slice(&(ELEMENT_SIZE as u64).to_be_bytes());
-    for part in parts {
-        frame(&mut transcript, part);
-    }
     let mut hasher = sha3::Shake256::default();
-    sha3::digest::Update::update(&mut hasher, &transcript);
+    update_framed(&mut hasher, b"libp521/v4");
+    update_framed(&mut hasher, b"SHAKE256");
+    update_framed(&mut hasher, tag);
+    sha3::digest::Update::update(&mut hasher, &(ELEMENT_SIZE as u64).to_be_bytes());
+    for part in parts {
+        update_framed(&mut hasher, part);
+    }
     let mut reader = hasher.finalize_xof();
     let mut out = [0u8; ELEMENT_SIZE];
     reader.read(&mut out);
@@ -50,9 +52,47 @@ pub fn delving_challenge(r: &[u8], pubkey: &[u8], message: &[u8]) -> [u8; ELEMEN
     e
 }
 
+/// Derive a SHAKE256 XOF reader bound to an entire batch `(scheme, seed, all (pk, sig, msg))`
+/// for generating 256-bit random linear combination weights.
+#[cfg(feature = "alloc")]
+pub(crate) fn batch_weight_reader(
+    scheme_domain: &[u8],
+    seed: &[u8; 32],
+    messages: &[&[u8]],
+    sigs: &[&[u8]],
+    pubkeys: &[&[u8]],
+) -> sha3::Shake256Reader {
+    let mut hasher = sha3::Shake256::default();
+    update_framed(&mut hasher, b"blvm-secp521r1/batch/v1");
+    update_framed(&mut hasher, scheme_domain);
+    update_framed(&mut hasher, seed);
+    sha3::digest::Update::update(&mut hasher, &(messages.len() as u64).to_be_bytes());
+    for i in 0..messages.len() {
+        update_framed(&mut hasher, pubkeys[i]);
+        update_framed(&mut hasher, sigs[i]);
+        update_framed(&mut hasher, messages[i]);
+    }
+    hasher.finalize_xof()
+}
+
+/// Draw a nonzero 256-bit batch weight `a_i in [1, 2^256 - 1]`.
+#[cfg(feature = "alloc")]
+pub(crate) fn next_batch_weight(reader: &mut sha3::Shake256Reader) -> Scalar {
+    let mut buf = [0u8; 32];
+    loop {
+        reader.read(&mut buf);
+        let s = Scalar::from_u256_le(&buf);
+        if !s.is_zero() {
+            return s;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate alloc;
+    use alloc::vec::Vec;
 
     #[test]
     fn shake_tags_are_domain_separated() {

@@ -64,6 +64,12 @@ jobs:
       - name: Release test
         run: cargo test --release --all-targets
 
+      - name: Clippy (no_std)
+        run: cargo clippy --no-default-features -- -D warnings
+
+      - name: Clippy (alloc)
+        run: cargo clippy --no-default-features --features alloc -- -D warnings
+
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
