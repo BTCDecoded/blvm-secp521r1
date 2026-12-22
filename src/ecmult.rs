@@ -371,11 +371,12 @@ impl PreparedComb {
 
 /// Point count at which `ecmult_multi` switches from joint wNAF to Pippenger.
 ///
-/// A batch of 8 signatures is 16 points here (one nonce point and one public
-/// key each). On this host that size dropped from 1.36 ms to 1.05 ms. The
-/// 32-signature batch is 64 points and stays on Pippenger (3.76 ms, no change).
+/// Measured on this host, release, CPU pinned. Unique-key batches contribute
+/// two points per signature. Joint wNAF beat Pippenger through 48 points
+/// (batch of 24: 2.62 ms vs 2.84 ms). At 64 points the two were tied
+/// (3.51 ms vs 3.48 ms), so 64 and above stay on Pippenger.
 #[cfg(feature = "alloc")]
-const STRAUSS_MAX_POINTS: usize = 16;
+const STRAUSS_MAX_POINTS: usize = 48;
 
 /// Variable-time joint Straus wNAF:
 /// `g_scalar·G + Σ scalars[i]·points[i]`.
@@ -669,7 +670,7 @@ mod tests {
     #[test]
     fn pippenger_msm_matches_naive_across_sizes() {
         let g = generator();
-        for n in [1usize, 3, 5, 16, 17, 50] {
+        for n in [1usize, 3, 5, 16, 48, 49, 50] {
             let mut scalars = Vec::with_capacity(n);
             let mut points = Vec::with_capacity(n);
             let mut g_scalar = Scalar::ZERO;

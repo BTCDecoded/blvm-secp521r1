@@ -14,7 +14,12 @@ exclude = ["tests/data/__pycache__/**", "**/*.pyc", "Cargo.toml.orig"]
 [features]
 default = ["std"]
 alloc = ["zeroize/alloc"]
-std = ["alloc", "sha2/std", "sha3/std"]
+std = ["alloc", "sha2/std", "sha3/std", "dep:libloading", "dep:miniz_oxide"]
+# Empty. Portable PTX is embedded on default `std` 64-bit builds and loaded at
+# runtime via the CUDA Driver API whenever an NVIDIA driver and device are
+# present. Kept so older `--features gpu` command lines still parse.
+# Runtime opt-out: BLVM_P521_GPU=0. Threshold BLVM_P521_GPU_BATCH_MIN (default 1536).
+gpu = []
 
 [lib]
 name = "blvm_secp521r1"
@@ -25,6 +30,8 @@ subtle = { version = "2.5", default-features = false }
 zeroize = { version = "1.8", default-features = false, features = ["derive"] }
 sha2 = { version = "0.10", default-features = false }
 sha3 = { version = "0.10", default-features = false }
+libloading = { version = "0.8", optional = true }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"], optional = true }
 
 [dev-dependencies]
 hex = "0.4"

@@ -1,4 +1,6 @@
-//! Pure Rust, `#![no_std]`, `#![forbid(unsafe_code)]` NIST P-521 (`secp521r1`).
+//! Pure Rust, `#![no_std]` NIST P-521 (`secp521r1`). `no_std` builds forbid unsafe code.
+//! Default `std` 64-bit builds embed portable CUDA PTX for batch verify and load
+//! it at runtime; missing driver, device, or init KAT stays on the CPU path.
 //!
 //! Two Schnorr schemes share this curve. They do not verify each other's signatures.
 //!
@@ -25,11 +27,21 @@
 //! ```
 
 #![no_std]
-#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64"))),
+    forbid(unsafe_code)
+)]
+#![cfg_attr(
+    all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")),
+    deny(unsafe_code)
+)]
 #![allow(clippy::needless_range_loop)]
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
+
+#[cfg(feature = "std")]
+extern crate std;
 
 pub mod delving;
 pub mod ecdh;
@@ -42,6 +54,12 @@ mod group;
 mod hash;
 mod scalar;
 mod tables;
+
+#[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub mod gpu;
+#[cfg(not(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[path = "gpu_stub.rs"]
+pub mod gpu;
 
 /// Size of a P-521 field element, coordinate, scalar, packed66 point, or x-only key.
 pub const ELEMENT_SIZE: usize = 66;

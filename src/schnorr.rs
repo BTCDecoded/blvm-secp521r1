@@ -40,6 +40,7 @@ fn sign_with_cached_pk(
     pk: &[u8; PUBKEY_SIZE],
     p_pt: Affine,
     aux: &[u8; 32],
+    #[cfg(feature = "alloc")] comb: Option<&PreparedComb>,
 ) -> Option<[u8; SIGNATURE_SIZE]> {
     let mask = Zeroizing::new(shake256_expand(b"schnorr/aux", &[aux]));
     let mut t = Zeroizing::new([0u8; ELEMENT_SIZE]);
@@ -57,9 +58,16 @@ fn sign_with_cached_pk(
     let mut sig = [0u8; SIGNATURE_SIZE];
     sig[..ELEMENT_SIZE].copy_from_slice(&r);
     sig[ELEMENT_SIZE..].copy_from_slice(&s.to_bytes());
-    // Fault-injection self-verification via the independent wNAF Jacobian path
-    // before releasing any signature.
+    // Fault-injection self-verification before releasing any signature.
+    // A reused signing key checks with its prepared comb; one-shot sign keeps
+    // the wNAF path so it does not pay for a table build.
     let e_check = hash_to_scalar(b"schnorr/challenge", &[&r, pk, message]);
+    #[cfg(feature = "alloc")]
+    let r_check = match comb {
+        Some(comb) => comb.mul_s_g_plus_e_q(&s, &e_check)?,
+        None => mul_s_g_minus_e_p(&s, &e_check, p_pt)?,
+    };
+    #[cfg(not(feature = "alloc"))]
     let r_check = mul_s_g_minus_e_p(&s, &e_check, p_pt)?;
     if encode_packed66(r_check) != r {
         return None;
@@ -79,7 +87,16 @@ pub fn sign(
     }
     let p_pt = mul_generator_const(&d)?;
     let pk = encode_packed66(p_pt);
-    sign_with_cached_pk(message, seckey, &d, &pk, p_pt, aux)
+    sign_with_cached_pk(
+        message,
+        seckey,
+        &d,
+        &pk,
+        p_pt,
+        aux,
+        #[cfg(feature = "alloc")]
+        None,
+    )
 }
 
 /// Verify a Hashstone packed66 signature. Messages of any length are accepted.
@@ -143,12 +160,15 @@ pub fn tweak_pubkey(pubkey: &[u8], tweak: &[u8; ELEMENT_SIZE]) -> Option<[u8; PU
 /// Signing key with cached public key and automatic zeroization on drop.
 ///
 /// Produces bit-identical signatures to [`sign`] while avoiding repeated
-/// public-key derivation across multiple messages.
+/// public-key derivation across multiple messages. With `alloc`, construction
+/// also builds the prepared verification table used by the self-check.
 pub struct SigningKey {
     seckey: [u8; ELEMENT_SIZE],
     scalar: Scalar,
     pubkey: [u8; PUBKEY_SIZE],
     p_pt: Affine,
+    #[cfg(feature = "alloc")]
+    comb: PreparedComb,
 }
 
 impl Drop for SigningKey {
@@ -172,6 +192,8 @@ impl SigningKey {
             scalar,
             pubkey,
             p_pt,
+            #[cfg(feature = "alloc")]
+            comb: PreparedComb::build(negate_affine(p_pt)),
         })
     }
 
@@ -190,6 +212,8 @@ impl SigningKey {
             &self.pubkey,
             self.p_pt,
             aux,
+            #[cfg(feature = "alloc")]
+            Some(&self.comb),
         )
     }
 
@@ -279,6 +303,9 @@ pub fn verify_batch_with_seed(
     if n == 0 {
         return true;
     }
+    if let Some(results) = crate::gpu::try_hashstone_verify_batch(messages, sigs, pubkeys) {
+        return results.iter().all(|&ok| ok);
+    }
     if n == 1 {
         return verify(messages[0], sigs[0], pubkeys[0]);
     }
@@ -352,6 +379,9 @@ pub fn verify_batch_results(messages: &[&[u8]], sigs: &[&[u8]], pubkeys: &[&[u8]
     }
     if n == 0 {
         return Vec::new();
+    }
+    if let Some(results) = crate::gpu::try_hashstone_verify_batch(messages, sigs, pubkeys) {
+        return results;
     }
     let mut results = vec![false; n];
     bisect_batch(messages, sigs, pubkeys, &mut results);
