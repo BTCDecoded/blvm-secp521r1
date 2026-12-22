@@ -141,6 +141,9 @@ pub fn verify_batch_with_seed(
     if n == 0 {
         return true;
     }
+    if let Some(results) = crate::gpu::try_delving_verify_batch(messages, sigs, pubkeys) {
+        return results.iter().all(|&ok| ok);
+    }
     if n == 1 {
         return verify(messages[0], sigs[0], pubkeys[0]);
     }
@@ -209,6 +212,9 @@ pub fn verify_batch_results(messages: &[&[u8]], sigs: &[&[u8]], pubkeys: &[&[u8]
     }
     if n == 0 {
         return Vec::new();
+    }
+    if let Some(results) = crate::gpu::try_delving_verify_batch(messages, sigs, pubkeys) {
+        return results;
     }
     let mut results = vec![false; n];
     bisect_batch(messages, sigs, pubkeys, &mut results);
