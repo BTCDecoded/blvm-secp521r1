@@ -52,6 +52,7 @@ mod ecmult;
 mod field;
 mod group;
 mod hash;
+mod modinv64;
 mod scalar;
 mod tables;
 

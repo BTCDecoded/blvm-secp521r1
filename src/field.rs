@@ -244,7 +244,7 @@ impl FieldElement {
         self
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn sqr_assign(&mut self) {
         let a0 = self.0[0];
         let a1 = self.0[1];
@@ -377,7 +377,7 @@ impl FieldElement {
         self
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn mul_assign(&mut self, b: &Self) {
         // Copy `self` first so `self` and `b` may alias, and so `out` does not
         // overlap the input limbs while columns are written.
@@ -408,35 +408,10 @@ impl FieldElement {
     }
 
     /// Variable-time modular inverse for public verification data.
-    /// Binary extended Euclidean algorithm. Returns 0 if `a == 0`.
-    pub(crate) fn inverse_var(self) -> Self {
-        let mut a = fe_to_u64x9(self);
-        if u64x9_is_zero(&a) {
-            return FE_ZERO;
-        }
-        let mut u = a;
-        let mut v = P_U64X9;
-        let mut x1 = U64X9_ONE;
-        let mut x2 = U64X9_ZERO;
-        while !u64x9_is_one(&u) && !u64x9_is_one(&v) {
-            while (u[0] & 1) == 0 {
-                u64x9_shr1(&mut u);
-                u64x9_half_mod_p(&mut x1);
-            }
-            while (v[0] & 1) == 0 {
-                u64x9_shr1(&mut v);
-                u64x9_half_mod_p(&mut x2);
-            }
-            if u64x9_cmp(&u, &v) >= 0 {
-                u64x9_sub(&mut u, &v);
-                u64x9_sub_mod_p(&mut x1, &x2);
-            } else {
-                u64x9_sub(&mut v, &u);
-                u64x9_sub_mod_p(&mut x2, &x1);
-            }
-        }
-        a = if u64x9_is_one(&u) { x1 } else { x2 };
-        u64x9_to_fe(a)
+    /// Safegcd / Bernstein-Yang (`modinv64_var`). Returns 0 if `a == 0`.
+    pub(crate) fn inverse_var(mut self) -> Self {
+        self.normalize();
+        FieldElement(crate::modinv64::inv_var_limbs(self.0))
     }
 
     /// Variable-time zero test for public data.
@@ -533,7 +508,7 @@ impl FieldElement {
 }
 
 /// Write `x * y` into `out`. `out` may alias neither input.
-#[inline]
+#[inline(always)]
 fn mul_inner(out: &mut [u64; 9], x: &[u64; 9], y: &[u64; 9]) {
     let a0 = x[0];
     let a1 = x[1];
@@ -682,120 +657,6 @@ fn mul_inner(out: &mut [u64; 9], x: &[u64; 9], y: &[u64; 9]) {
 #[inline]
 pub(crate) const fn curve_b() -> FieldElement {
     FE_CURVE_B
-}
-
-const U64X9_ZERO: [u64; 9] = [0; 9];
-const U64X9_ONE: [u64; 9] = [1, 0, 0, 0, 0, 0, 0, 0, 0];
-/// `p = 2^521 - 1` as nine little-endian 64-bit limbs.
-const P_U64X9: [u64; 9] = [
-    u64::MAX,
-    u64::MAX,
-    u64::MAX,
-    u64::MAX,
-    u64::MAX,
-    u64::MAX,
-    u64::MAX,
-    u64::MAX,
-    0x1ff,
-];
-
-fn fe_to_u64x9(fe: FieldElement) -> [u64; 9] {
-    let b = fe.to_bytes();
-    let mut out = [0u64; 9];
-    for i in 0..8 {
-        let start = 66 - 8 * (i + 1);
-        out[i] = u64::from_be_bytes(b[start..start + 8].try_into().unwrap());
-    }
-    out[8] = u16::from_be_bytes([b[0], b[1]]) as u64;
-    out
-}
-
-fn u64x9_to_fe(limbs: [u64; 9]) -> FieldElement {
-    // Repack 9×64-bit integer limbs into the 9×58-bit field representation.
-    let w0 = limbs[0];
-    let w1 = limbs[1];
-    let w2 = limbs[2];
-    let w3 = limbs[3];
-    let w4 = limbs[4];
-    let w5 = limbs[5];
-    let w6 = limbs[6];
-    let w7 = limbs[7];
-    let w8 = limbs[8];
-    let l0 = w0 & LIMB_MASK;
-    let l1 = ((w0 >> 58) | (w1 << 6)) & LIMB_MASK;
-    let l2 = ((w1 >> 52) | (w2 << 12)) & LIMB_MASK;
-    let l3 = ((w2 >> 46) | (w3 << 18)) & LIMB_MASK;
-    let l4 = ((w3 >> 40) | (w4 << 24)) & LIMB_MASK;
-    let l5 = ((w4 >> 34) | (w5 << 30)) & LIMB_MASK;
-    let l6 = ((w5 >> 28) | (w6 << 36)) & LIMB_MASK;
-    let l7 = ((w6 >> 22) | (w7 << 42)) & LIMB_MASK;
-    let l8 = (w7 >> 16) | (w8 << 48);
-    FieldElement([l0, l1, l2, l3, l4, l5, l6, l7, l8])
-}
-
-#[inline]
-fn u64x9_is_zero(a: &[u64; 9]) -> bool {
-    a.iter().all(|&x| x == 0)
-}
-
-#[inline]
-fn u64x9_is_one(a: &[u64; 9]) -> bool {
-    a[0] == 1 && a[1..].iter().all(|&x| x == 0)
-}
-
-fn u64x9_cmp(a: &[u64; 9], b: &[u64; 9]) -> i8 {
-    for i in (0..9).rev() {
-        if a[i] > b[i] {
-            return 1;
-        }
-        if a[i] < b[i] {
-            return -1;
-        }
-    }
-    0
-}
-
-fn u64x9_shr1(a: &mut [u64; 9]) {
-    for i in 0..8 {
-        a[i] = (a[i] >> 1) | (a[i + 1] << 63);
-    }
-    a[8] >>= 1;
-}
-
-fn u64x9_sub(a: &mut [u64; 9], b: &[u64; 9]) {
-    let mut borrow = 0u64;
-    for i in 0..9 {
-        let (d, b1) = a[i].overflowing_sub(b[i]);
-        let (d, b2) = d.overflowing_sub(borrow);
-        a[i] = d;
-        borrow = (b1 | b2) as u64;
-    }
-}
-
-fn u64x9_add(a: &mut [u64; 9], b: &[u64; 9]) {
-    let mut carry = 0u64;
-    for i in 0..9 {
-        let (s, c1) = a[i].overflowing_add(b[i]);
-        let (s, c2) = s.overflowing_add(carry);
-        a[i] = s;
-        carry = (c1 | c2) as u64;
-    }
-}
-
-fn u64x9_sub_mod_p(a: &mut [u64; 9], b: &[u64; 9]) {
-    if u64x9_cmp(a, b) >= 0 {
-        u64x9_sub(a, b);
-    } else {
-        u64x9_add(a, &P_U64X9);
-        u64x9_sub(a, b);
-    }
-}
-
-fn u64x9_half_mod_p(a: &mut [u64; 9]) {
-    if (a[0] & 1) != 0 {
-        u64x9_add(a, &P_U64X9);
-    }
-    u64x9_shr1(a);
 }
 
 #[cfg(test)]
