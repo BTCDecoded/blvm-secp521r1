@@ -209,7 +209,6 @@ impl Scalar {
     }
 
     /// Constant-time `-self mod n`.
-    #[cfg(any(feature = "alloc", test))]
     #[inline]
     pub fn negate(self) -> Self {
         let mut r = [0u64; 9];
@@ -262,57 +261,197 @@ impl Scalar {
         res
     }
 
+    /// Extract `count` (`1..=16`) bits starting at `offset` (variable-time, public scalars).
+    #[inline]
+    fn get_bits_var(&self, offset: usize, count: usize) -> u32 {
+        let limb = offset >> 6;
+        let shift = offset & 63;
+        if limb >= 9 {
+            return 0;
+        }
+        let mut val = self.0[limb] >> shift;
+        if shift + count > 64 && limb + 1 < 9 {
+            val |= self.0[limb + 1] << (64 - shift);
+        }
+        (val as u32) & ((1u32 << count) - 1)
+    }
+
+    /// Variable-time wNAF recoding into `out` (`len` slots, `2 <= w <= 15`).
+    /// Returns the number of significant entries (`last_nonzero + 1`, or `0`).
+    /// Public verification data only.
+    pub(crate) fn wnaf_into(&self, out: &mut [i16], w: usize) -> usize {
+        debug_assert!((2..=15).contains(&w));
+        let len = out.len();
+        out.fill(0);
+        let mut last_set_bit: isize = -1;
+        let mut bit = 0usize;
+        let mut carry = 0i32;
+
+        while bit < len {
+            if self.get_bits_var(bit, 1) as i32 == carry {
+                bit += 1;
+                continue;
+            }
+            let now = w.min(len - bit);
+            let mut word = self.get_bits_var(bit, now) as i32 + carry;
+            carry = (word >> (w - 1)) & 1;
+            word -= carry << w;
+            out[bit] = word as i16;
+            last_set_bit = bit as isize;
+            bit += now;
+        }
+        debug_assert_eq!(carry, 0);
+        (last_set_bit + 1) as usize
+    }
+
     /// Variable-time wNAF recoding of a public scalar into odd signed digits in
     /// `[-(2^(w-1) - 1), +(2^(w-1) - 1)]`, returning `522` entries (indices `0..522`).
     pub(crate) fn wnaf(&self, w: usize) -> [i16; 522] {
-        debug_assert!((2..=10).contains(&w));
         let mut out = [0i16; 522];
-        let mut limbs = self.0;
-        let window_mask = (1u64 << w) - 1;
-        let half_window = 1i64 << (w - 1);
-        let full_window = 1i64 << w;
-
-        let mut i = 0usize;
-        while i < 522 {
-            // Check bit 0 of current shifted scalar.
-            if (limbs[0] & 1) != 0 {
-                let mut digit = (limbs[0] & window_mask) as i64;
-                if digit >= half_window {
-                    digit -= full_window;
-                    // Add |digit| to limbs (effectively subtracting negative digit).
-                    let add = (-digit) as u64;
-                    let mut carry = add as u128;
-                    for limb in &mut limbs {
-                        let s = (*limb as u128) + carry;
-                        *limb = s as u64;
-                        carry = s >> 64;
-                        if carry == 0 {
-                            break;
-                        }
-                    }
-                } else {
-                    // Subtract positive digit from limbs.
-                    let sub = digit as u64;
-                    let mut borrow = sub as u128;
-                    for limb in &mut limbs {
-                        let d = (*limb as u128).wrapping_sub(borrow);
-                        *limb = d as u64;
-                        borrow = (d >> 127) & 1;
-                        if borrow == 0 {
-                            break;
-                        }
-                    }
-                }
-                out[i] = digit as i16;
-            }
-            // Shift right by 1 bit.
-            for j in 0..8 {
-                limbs[j] = (limbs[j] >> 1) | (limbs[j + 1] << 63);
-            }
-            limbs[8] >>= 1;
-            i += 1;
-        }
+        self.wnaf_into(&mut out, w);
         out
+    }
+
+    /// Split `self = w0 + w1·2^261` with `w0 < 2^261` and `w1 < 2^260`.
+    #[inline]
+    pub(crate) fn split_261(self) -> (Self, Self) {
+        let mut w0 = self.0;
+        w0[4] &= 0x1f;
+        w0[5] = 0;
+        w0[6] = 0;
+        w0[7] = 0;
+        w0[8] = 0;
+        let mut w1 = [0u64; 9];
+        w1[0] = (self.0[4] >> 5) | (self.0[5] << 59);
+        w1[1] = (self.0[5] >> 5) | (self.0[6] << 59);
+        w1[2] = (self.0[6] >> 5) | (self.0[7] << 59);
+        w1[3] = (self.0[7] >> 5) | (self.0[8] << 59);
+        w1[4] = self.0[8] >> 5;
+        (Scalar(w0), Scalar(w1))
+    }
+
+    /// Half-GCD of `(n, self)` using 64-bit Lehmer steps: returns `(u, u_neg, v)` with
+    /// `v · self ≡ ±u (mod n)`, `0 ≤ u < 2^261`, and `0 < v < 2^261`.
+    /// `None` if `self == 0`. Public verification data only.
+    pub(crate) fn half_gcd(&self) -> Option<(Self, bool, Self)> {
+        if self.is_zero() {
+            return None;
+        }
+        let mut a = CURVE_N_LIMBS;
+        let mut b = self.0;
+        let mut ta = [0u64; 5];
+        let mut tb = [1u64, 0, 0, 0, 0];
+        // Invariant: b ≡ (-1)^sign_b * tb * self (mod n).
+        let mut sign_b = false;
+
+        for _ in 0..600 {
+            let bb = u9_bitlen(&b);
+            if bb <= 261 {
+                break;
+            }
+            let ba = u9_bitlen(&a);
+            if ba < bb {
+                return None;
+            }
+
+            // Shift >= 261 so top 61-bit prefixes remain >= 2^261 throughout Lehmer steps.
+            let shift = if ba > 322 { ba - 61 } else { 261 };
+            let mut x = u9_rshift64(&a, shift);
+            let mut y = u9_rshift64(&b, shift);
+            let (mut u00, mut u01, mut u10, mut u11) = (1u64, 0u64, 0u64, 1u64);
+            let mut even = false;
+            let mut steps = 0u32;
+
+            loop {
+                let (q_lo, q_hi) = if !even {
+                    if y <= u10 || x < u01 {
+                        break;
+                    }
+                    ((x - u01) / (y + u11), (x + u00) / (y - u10))
+                } else {
+                    if y <= u11 || x < u00 {
+                        break;
+                    }
+                    ((x - u00) / (y + u10), (x + u01) / (y - u11))
+                };
+                if q_lo == 0 || q_lo != q_hi || q_lo >= (1u64 << 30) {
+                    break;
+                }
+                let nu00 = u00 + q_lo * u10;
+                let nu01 = u01 + q_lo * u11;
+                if nu00 >= (1u64 << 30) || nu01 >= (1u64 << 30) {
+                    break;
+                }
+                let nx = x - q_lo * y;
+                if (!even && nx < nu01) || (even && nx < nu00) {
+                    break;
+                }
+                u00 = u10;
+                u01 = u11;
+                u10 = nu00;
+                u11 = nu01;
+                x = y;
+                y = nx;
+                even = !even;
+                steps += 1;
+                if (!even && y <= u10) || (even && y <= u11) {
+                    break;
+                }
+            }
+
+            if steps > 0 {
+                let (na, nb) = if !even {
+                    (
+                        u9_lincomb_sub(&a, u00, &b, u01),
+                        u9_lincomb_sub(&b, u11, &a, u10),
+                    )
+                } else {
+                    (
+                        u9_lincomb_sub(&b, u01, &a, u00),
+                        u9_lincomb_sub(&a, u10, &b, u11),
+                    )
+                };
+                let nta = u5_lincomb_add(&ta, u00, &tb, u01);
+                let ntb = u5_lincomb_add(&ta, u10, &tb, u11);
+                a = na;
+                b = nb;
+                ta = nta;
+                tb = ntb;
+                sign_b ^= even;
+            } else {
+                // Single exact Euclid step via binary shift-subtract.
+                while u9_cmp(&a, &b) >= 0 {
+                    let mut s = u9_bitlen(&a) - bb;
+                    if s > 0 {
+                        let d = u9_shl(&b, s);
+                        if u9_cmp(&a, &d) < 0 {
+                            s -= 1;
+                        }
+                    }
+                    u9_sub_shl(&mut a, &b, s);
+                    u5_add_shl(&mut ta, &tb, s);
+                }
+                core::mem::swap(&mut a, &mut b);
+                core::mem::swap(&mut ta, &mut tb);
+                sign_b = !sign_b;
+            }
+        }
+
+        if tb == [0u64; 5] || u5_bitlen(&tb) > 261 || u9_bitlen(&b) > 261 {
+            return None;
+        }
+        let u = Scalar(b);
+        let mut v_limbs = [0u64; 9];
+        v_limbs[..5].copy_from_slice(&tb);
+        let v = Scalar(v_limbs);
+        let mut rhs = u;
+        if sign_b {
+            rhs = rhs.negate();
+        }
+        if v.mul(*self).0 != rhs.0 {
+            return None;
+        }
+        Some((u, sign_b, v))
     }
 
     /// Extract `w`-bit unsigned window at bit offset `bit_offset` (variable-time,
@@ -401,6 +540,131 @@ fn add_wide(a: &[u64; 18], b: &[u64; 18]) -> [u64; 18] {
 #[inline]
 pub(crate) fn bytes_lt_n(s: &[u8; ELEMENT_SIZE]) -> bool {
     Scalar::from_bytes(s).is_some()
+}
+
+fn u9_bitlen(a: &[u64; 9]) -> u32 {
+    for i in (0..9).rev() {
+        if a[i] != 0 {
+            return (i as u32) * 64 + (64 - a[i].leading_zeros());
+        }
+    }
+    0
+}
+
+fn u9_cmp(a: &[u64; 9], b: &[u64; 9]) -> i8 {
+    for i in (0..9).rev() {
+        if a[i] > b[i] {
+            return 1;
+        }
+        if a[i] < b[i] {
+            return -1;
+        }
+    }
+    0
+}
+
+#[inline]
+fn u5_bitlen(a: &[u64; 5]) -> u32 {
+    for i in (0..5).rev() {
+        if a[i] != 0 {
+            return (i as u32) * 64 + (64 - a[i].leading_zeros());
+        }
+    }
+    0
+}
+
+#[inline]
+fn u9_rshift64(a: &[u64; 9], shift: u32) -> u64 {
+    let w = (shift / 64) as usize;
+    let b = shift % 64;
+    if w >= 9 {
+        return 0;
+    }
+    let mut v = a[w] >> b;
+    if b != 0 && w + 1 < 9 {
+        v |= a[w + 1] << (64 - b);
+    }
+    v
+}
+
+/// Compute `ca * a - cb * b` (guaranteed non-negative, `ca, cb < 2^30`).
+#[inline]
+fn u9_lincomb_sub(a: &[u64; 9], ca: u64, b: &[u64; 9], cb: u64) -> [u64; 9] {
+    let mut out = [0u64; 9];
+    let mut acc: i128 = 0;
+    for i in 0..9 {
+        acc += (a[i] as u128 * ca as u128) as i128 - (b[i] as u128 * cb as u128) as i128;
+        out[i] = acc as u64;
+        acc >>= 64;
+    }
+    debug_assert_eq!(acc, 0);
+    out
+}
+
+/// Compute `ca * a + cb * b` over 5 limbs (`ca, cb < 2^30`).
+#[inline]
+fn u5_lincomb_add(a: &[u64; 5], ca: u64, b: &[u64; 5], cb: u64) -> [u64; 5] {
+    let mut out = [0u64; 5];
+    let mut acc: u128 = 0;
+    for i in 0..5 {
+        acc += (a[i] as u128) * (ca as u128) + (b[i] as u128) * (cb as u128);
+        out[i] = acc as u64;
+        acc >>= 64;
+    }
+    debug_assert_eq!(acc, 0);
+    out
+}
+
+fn u9_sub_shl(a: &mut [u64; 9], b: &[u64; 9], places: u32) {
+    let words = (places / 64) as usize;
+    let offset = places % 64;
+    let mut borrow = 0u128;
+    for i in words..9 {
+        let mut s = b[i - words] << offset;
+        if offset != 0 && i > words {
+            s |= b[i - words - 1] >> (64 - offset);
+        }
+        let d = (a[i] as u128).wrapping_sub(s as u128).wrapping_sub(borrow);
+        a[i] = d as u64;
+        borrow = (d >> 127) & 1;
+    }
+    debug_assert_eq!(borrow, 0);
+}
+
+fn u5_add_shl(a: &mut [u64; 5], b: &[u64; 5], places: u32) {
+    let words = (places / 64) as usize;
+    let offset = places % 64;
+    let mut carry = 0u128;
+    for i in words..5 {
+        let mut s = b[i - words] << offset;
+        if offset != 0 && i > words {
+            s |= b[i - words - 1] >> (64 - offset);
+        }
+        let sum = (a[i] as u128) + (s as u128) + carry;
+        a[i] = sum as u64;
+        carry = sum >> 64;
+    }
+    debug_assert_eq!(carry, 0);
+}
+
+fn u9_shl(a: &[u64; 9], places: u32) -> [u64; 9] {
+    if places == 0 {
+        return *a;
+    }
+    let words = (places / 64) as usize;
+    let offset = places % 64;
+    let mut out = [0u64; 9];
+    if words >= 9 {
+        return out;
+    }
+    for i in words..9 {
+        let mut v = a[i - words] << offset;
+        if offset != 0 && i > words {
+            v |= a[i - words - 1] >> (64 - offset);
+        }
+        out[i] = v;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -529,6 +793,83 @@ mod tests {
                 }
                 assert_eq!(acc.to_bytes(), s.to_bytes(), "wnaf w={w}");
             }
+        }
+    }
+
+    fn scalar_from_u64(v: u64) -> Scalar {
+        Scalar([v, 0, 0, 0, 0, 0, 0, 0, 0])
+    }
+
+    fn check_half_gcd(e: Scalar) {
+        let (u, u_neg, v) = e.half_gcd().expect("nonzero e");
+        assert!(!v.is_zero());
+        assert!(u.0[4] < 0x20 && u.0[5] == 0 && u.0[6] == 0 && u.0[7] == 0 && u.0[8] == 0);
+        assert!(v.0[4] < 0x20 && v.0[5] == 0 && v.0[6] == 0 && v.0[7] == 0 && v.0[8] == 0);
+        let lhs = v.mul(e);
+        let rhs = if u_neg { u.negate() } else { u };
+        assert_eq!(lhs.0, rhs.0);
+    }
+
+    #[test]
+    fn half_gcd_edges_and_random() {
+        assert!(Scalar::ZERO.half_gcd().is_none());
+        let n1 = Scalar::from_bytes(&n_minus_one()).unwrap();
+        let mut two_261 = [0u64; 9];
+        two_261[4] = 0x20;
+        let edges = [
+            Scalar::ONE,
+            scalar_from_u64(2),
+            n1,
+            n1.add(n1),
+            Scalar(two_261),
+            Scalar(two_261).add(n1),
+            Scalar(two_261).add(Scalar::ONE),
+            {
+                let mut b = [0u64; 9];
+                b[8] = 1 << 8;
+                Scalar(b)
+            },
+            scalar_from_u64(1 << 4),
+        ];
+        for e in edges {
+            check_half_gcd(e);
+        }
+        let mut rnd = [0u8; ELEMENT_SIZE];
+        rnd[1] = 0x5a;
+        rnd[17] = 0xff;
+        rnd[40] = 0x81;
+        rnd[65] = 0x7f;
+        check_half_gcd(Scalar::from_bytes(&rnd).unwrap());
+        let mut fa = Scalar::ONE;
+        let mut fb = Scalar::ONE;
+        for _ in 0..370 {
+            let fnxt = fa.add(fb);
+            fa = fb;
+            fb = fnxt;
+        }
+        check_half_gcd(fa);
+    }
+
+    #[test]
+    fn split_261_reconstructs() {
+        let n1 = Scalar::from_bytes(&n_minus_one()).unwrap();
+        let mut rnd = [0u8; ELEMENT_SIZE];
+        rnd[1] = 0x5a;
+        rnd[17] = 0xff;
+        rnd[40] = 0x81;
+        rnd[65] = 0x7f;
+        let mut two_261 = Scalar::ZERO;
+        two_261.0[4] = 0x20;
+        for s in [
+            Scalar::ZERO,
+            Scalar::ONE,
+            n1,
+            Scalar::from_bytes(&rnd).unwrap(),
+        ] {
+            let (w0, w1) = s.split_261();
+            assert!(w0.0[4] < 0x20 && w0.0[5] == 0);
+            assert!(w1.0[4] < 0x10 && w1.0[5] == 0);
+            assert_eq!(w0.add(w1.mul(two_261)).0, s.0);
         }
     }
 }

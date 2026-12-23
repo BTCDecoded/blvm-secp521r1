@@ -10,8 +10,10 @@ use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(feature = "alloc")]
 use crate::ecmult::{PreparedComb, ecmult_multi};
-use crate::ecmult::{mul_generator, mul_generator_const, mul_s_g_minus_e_p};
-use crate::encoding::{decode_packed66_point, encode_packed66, is_canonical_packed66_syntax};
+use crate::ecmult::{mul_generator, mul_generator_const, verify_s_g_minus_e_p_eq_r};
+use crate::encoding::{
+    decode_packed66_pair, decode_packed66_point, encode_packed66, is_canonical_packed66_syntax,
+};
 #[cfg(feature = "alloc")]
 use crate::group::negate_affine;
 use crate::group::{Affine, Jacobian};
@@ -59,17 +61,20 @@ fn sign_with_cached_pk(
     sig[..ELEMENT_SIZE].copy_from_slice(&r);
     sig[ELEMENT_SIZE..].copy_from_slice(&s.to_bytes());
     // Fault-injection self-verification before releasing any signature.
-    // A reused signing key checks with its prepared comb; one-shot sign keeps
-    // the wNAF path so it does not pay for a table build.
+    // A reused signing key checks with its prepared comb; one-shot sign uses
+    // the half-GCD verify equation against the nonce point.
     let e_check = hash_to_scalar(b"schnorr/challenge", &[&r, pk, message]);
     #[cfg(feature = "alloc")]
-    let r_check = match comb {
-        Some(comb) => comb.mul_s_g_plus_e_q(&s, &e_check)?,
-        None => mul_s_g_minus_e_p(&s, &e_check, p_pt)?,
+    let ok = match comb {
+        Some(comb) => match comb.mul_s_g_plus_e_q(&s, &e_check) {
+            Some(r_check) => encode_packed66(r_check) == r,
+            None => false,
+        },
+        None => verify_s_g_minus_e_p_eq_r(&s, &e_check, p_pt, r_pt),
     };
     #[cfg(not(feature = "alloc"))]
-    let r_check = mul_s_g_minus_e_p(&s, &e_check, p_pt)?;
-    if encode_packed66(r_check) != r {
+    let ok = verify_s_g_minus_e_p_eq_r(&s, &e_check, p_pt, r_pt);
+    if !ok {
         return None;
     }
     Some(sig)
@@ -112,16 +117,11 @@ pub fn verify(message: &[u8], sig: &[u8], pubkey: &[u8]) -> bool {
     let Some(s) = Scalar::from_bytes(&s_bytes) else {
         return false;
     };
-    let Some(p_pt) = decode_packed66_point(pubkey) else {
+    let Some((p_pt, r_pt)) = decode_packed66_pair(pubkey, r_bytes) else {
         return false;
     };
     let e = hash_to_scalar(b"schnorr/challenge", &[r_bytes, pubkey, message]);
-    let Some(r_prime) = mul_s_g_minus_e_p(&s, &e, p_pt) else {
-        return false;
-    };
-    // Because `r_prime` is a valid curve point, `encode_packed66(r_prime) == r_bytes`
-    // implies `r_bytes` is a canonical on-curve packed66 point equal to `r_prime`.
-    encode_packed66(r_prime).as_slice() == r_bytes
+    verify_s_g_minus_e_p_eq_r(&s, &e, p_pt, r_pt)
 }
 
 /// Add a scalar tweak `tweak` (`< n`) to `seckey`: `d' = (d + tweak) mod n`.
@@ -329,22 +329,21 @@ pub fn verify_batch_with_seed(
             return false;
         }
         let s = Scalar::from_bytes_unchecked(&s_bytes);
-        let Some(r_pt) = decode_packed66_point(r_bytes) else {
-            return false;
-        };
-
         let pk_arr: [u8; PUBKEY_SIZE] = pk_slice.try_into().expect("66-byte pk");
-        let pk_idx = if let Some(&idx) = pk_map.get(&pk_arr) {
-            idx
+        let (pk_idx, r_pt) = if let Some(&idx) = pk_map.get(&pk_arr) {
+            let Some(r_pt) = decode_packed66_point(r_bytes) else {
+                return false;
+            };
+            (idx, r_pt)
         } else {
-            let Some(p_pt) = decode_packed66_point(pk_slice) else {
+            let Some((p_pt, r_pt)) = decode_packed66_pair(pk_slice, r_bytes) else {
                 return false;
             };
             let idx = points.len();
             points.push(p_pt);
             scalars.push(Scalar::ZERO);
             pk_map.insert(pk_arr, idx);
-            idx
+            (idx, r_pt)
         };
 
         let e = hash_to_scalar(b"schnorr/challenge", &[r_bytes, pk_slice, messages[i]]);

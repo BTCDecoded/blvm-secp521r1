@@ -2,7 +2,7 @@
 
 use crate::ELEMENT_SIZE;
 use crate::field::FieldElement;
-use crate::group::{Affine, is_on_curve, lift_x_with_parity};
+use crate::group::{Affine, is_on_curve, lift_x_with_parity, lift_x_with_parity_pair};
 use crate::scalar::Scalar;
 
 /// Size of a SEC 1 compressed P-521 public key (`0x02`/`0x03 || X`).
@@ -46,6 +46,29 @@ pub(crate) fn decode_packed66_point(enc: &[u8]) -> Option<Affine> {
     x_bytes[0] &= 0x01;
     let x = FieldElement::from_bytes(&x_bytes)?;
     lift_x_with_parity(x, odd)
+}
+
+pub(crate) fn decode_packed66_pair(enc1: &[u8], enc2: &[u8]) -> Option<(Affine, Affine)> {
+    if enc1.len() != ELEMENT_SIZE
+        || enc2.len() != ELEMENT_SIZE
+        || enc1[0] & 0x7e != 0
+        || enc2[0] & 0x7e != 0
+    {
+        return None;
+    }
+    let mut x1_bytes = [0u8; ELEMENT_SIZE];
+    x1_bytes.copy_from_slice(enc1);
+    let odd1 = x1_bytes[0] & 0x80 != 0;
+    x1_bytes[0] &= 0x01;
+    let x1 = FieldElement::from_bytes(&x1_bytes)?;
+
+    let mut x2_bytes = [0u8; ELEMENT_SIZE];
+    x2_bytes.copy_from_slice(enc2);
+    let odd2 = x2_bytes[0] & 0x80 != 0;
+    x2_bytes[0] &= 0x01;
+    let x2 = FieldElement::from_bytes(&x2_bytes)?;
+
+    lift_x_with_parity_pair(x1, odd1, x2, odd2)
 }
 
 #[inline]

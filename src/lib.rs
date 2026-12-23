@@ -49,9 +49,14 @@ pub mod encoding;
 pub mod schnorr;
 
 mod ecmult;
+#[cfg(all(feature = "std", target_arch = "x86_64", has_stable_avx512))]
+mod ecmult_ifma;
 mod field;
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+mod field_x86_64;
 mod group;
 mod hash;
+mod modinv64;
 mod scalar;
 mod tables;
 
