@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 #[cfg(feature = "alloc")]
 use crate::ecmult::{PreparedComb, ecmult_multi};
-use crate::ecmult::{mul_generator_const, mul_s_g_minus_e_p_bytes};
+use crate::ecmult::{mul_generator_const, verify_s_g_minus_e_p_eq_r};
 use crate::field::FieldElement;
 use crate::group::lift_x_even;
 #[cfg(feature = "alloc")]
@@ -58,15 +58,12 @@ pub fn verify(message: &[u8], sig: &[u8], pubkey: &[u8]) -> bool {
     let Some(p_pt) = lift_x_even(pubkey) else {
         return false;
     };
-    let e = delving_challenge(r_bytes, pubkey, message);
-    let s = Scalar::from_bytes_unchecked(&s_bytes);
-    let Some(r_pt) = mul_s_g_minus_e_p_bytes(&s, &e, p_pt) else {
+    let Some(r_pt) = lift_x_even(r_bytes) else {
         return false;
     };
-    if r_pt.y.is_odd() {
-        return false;
-    }
-    r_pt.x.to_bytes().as_slice() == r_bytes
+    let e = delving_challenge(r_bytes, pubkey, message);
+    let s = Scalar::from_bytes_unchecked(&s_bytes);
+    verify_s_g_minus_e_p_eq_r(&s, &Scalar::from_bytes_unchecked(&e), p_pt, r_pt)
 }
 
 /// Prepared Delving verifier for repeated verification under one x-only public key.

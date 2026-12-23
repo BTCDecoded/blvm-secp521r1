@@ -209,7 +209,6 @@ impl Scalar {
     }
 
     /// Constant-time `-self mod n`.
-    #[cfg(any(feature = "alloc", test))]
     #[inline]
     pub fn negate(self) -> Self {
         let mut r = [0u64; 9];
@@ -315,6 +314,81 @@ impl Scalar {
         out
     }
 
+    /// Split `self = w0 + w1·2^261` with `w0 < 2^261` and `w1 < 2^260`.
+    #[inline]
+    pub(crate) fn split_261(self) -> (Self, Self) {
+        let mut w0 = self.0;
+        w0[4] &= 0x1f;
+        w0[5] = 0;
+        w0[6] = 0;
+        w0[7] = 0;
+        w0[8] = 0;
+        let mut w1 = [0u64; 9];
+        w1[0] = (self.0[4] >> 5) | (self.0[5] << 59);
+        w1[1] = (self.0[5] >> 5) | (self.0[6] << 59);
+        w1[2] = (self.0[6] >> 5) | (self.0[7] << 59);
+        w1[3] = (self.0[7] >> 5) | (self.0[8] << 59);
+        w1[4] = self.0[8] >> 5;
+        (Scalar(w0), Scalar(w1))
+    }
+
+    /// Half-GCD of `(n, self)`: returns `(u, u_neg, v)` with
+    /// `v · self ≡ ±u (mod n)`, `0 ≤ u < 2^261`, and `0 < v < 2^261`.
+    /// `None` if `self == 0`. Public verification data only.
+    pub(crate) fn half_gcd(&self) -> Option<(Self, bool, Self)> {
+        if self.is_zero() {
+            return None;
+        }
+        let mut upper = CURVE_N_LIMBS;
+        let mut lower = self.0;
+        let mut before = [0u64; 9];
+        let mut after = [1u64, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut negative = false;
+        let mut guard = 0u32;
+        while u9_bitlen(&lower) > 261 {
+            guard += 1;
+            if guard > 1200 {
+                return None;
+            }
+            if u9_cmp(&upper, &lower) < 0 {
+                core::mem::swap(&mut upper, &mut lower);
+                core::mem::swap(&mut before, &mut after);
+                negative = !negative;
+                continue;
+            }
+            let bu = u9_bitlen(&upper);
+            let bl = u9_bitlen(&lower);
+            if bu < bl {
+                return None;
+            }
+            let mut shift = bu - bl;
+            let mut divisor = u9_shl(&lower, shift);
+            if u9_cmp(&upper, &divisor) < 0 {
+                if shift == 0 {
+                    return None;
+                }
+                shift -= 1;
+                divisor = u9_shl(&lower, shift);
+            }
+            u9_sub(&mut upper, &divisor);
+            let factor = u9_shl(&after, shift);
+            u9_add(&mut before, &factor);
+        }
+        if after == [0u64; 9] || u9_bitlen(&after) > 261 || u9_bitlen(&lower) > 261 {
+            return None;
+        }
+        let u = Scalar(lower);
+        let v = Scalar(after);
+        let mut rhs = u;
+        if negative {
+            rhs = rhs.negate();
+        }
+        if v.mul(*self).0 != rhs.0 {
+            return None;
+        }
+        Some((u, negative, v))
+    }
+
     /// Extract `w`-bit unsigned window at bit offset `bit_offset` (variable-time,
     /// used in Pippenger MSM on public scalars).
     #[cfg(feature = "alloc")]
@@ -401,6 +475,69 @@ fn add_wide(a: &[u64; 18], b: &[u64; 18]) -> [u64; 18] {
 #[inline]
 pub(crate) fn bytes_lt_n(s: &[u8; ELEMENT_SIZE]) -> bool {
     Scalar::from_bytes(s).is_some()
+}
+
+fn u9_bitlen(a: &[u64; 9]) -> u32 {
+    for i in (0..9).rev() {
+        if a[i] != 0 {
+            return (i as u32) * 64 + (64 - a[i].leading_zeros());
+        }
+    }
+    0
+}
+
+fn u9_cmp(a: &[u64; 9], b: &[u64; 9]) -> i8 {
+    for i in (0..9).rev() {
+        if a[i] > b[i] {
+            return 1;
+        }
+        if a[i] < b[i] {
+            return -1;
+        }
+    }
+    0
+}
+
+fn u9_add(a: &mut [u64; 9], b: &[u64; 9]) {
+    let mut carry = 0u128;
+    for i in 0..9 {
+        let s = a[i] as u128 + b[i] as u128 + carry;
+        a[i] = s as u64;
+        carry = s >> 64;
+    }
+    debug_assert_eq!(carry, 0);
+}
+
+fn u9_sub(a: &mut [u64; 9], b: &[u64; 9]) {
+    let mut borrow = 0u128;
+    for i in 0..9 {
+        let d = (a[i] as u128)
+            .wrapping_sub(b[i] as u128)
+            .wrapping_sub(borrow);
+        a[i] = d as u64;
+        borrow = (d >> 127) & 1;
+    }
+    debug_assert_eq!(borrow, 0);
+}
+
+fn u9_shl(a: &[u64; 9], places: u32) -> [u64; 9] {
+    if places == 0 {
+        return *a;
+    }
+    let words = (places / 64) as usize;
+    let offset = places % 64;
+    let mut out = [0u64; 9];
+    if words >= 9 {
+        return out;
+    }
+    for i in words..9 {
+        let mut v = a[i - words] << offset;
+        if offset != 0 && i > words {
+            v |= a[i - words - 1] >> (64 - offset);
+        }
+        out[i] = v;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -529,6 +666,83 @@ mod tests {
                 }
                 assert_eq!(acc.to_bytes(), s.to_bytes(), "wnaf w={w}");
             }
+        }
+    }
+
+    fn scalar_from_u64(v: u64) -> Scalar {
+        Scalar([v, 0, 0, 0, 0, 0, 0, 0, 0])
+    }
+
+    fn check_half_gcd(e: Scalar) {
+        let (u, u_neg, v) = e.half_gcd().expect("nonzero e");
+        assert!(!v.is_zero());
+        assert!(u.0[4] < 0x20 && u.0[5] == 0 && u.0[6] == 0 && u.0[7] == 0 && u.0[8] == 0);
+        assert!(v.0[4] < 0x20 && v.0[5] == 0 && v.0[6] == 0 && v.0[7] == 0 && v.0[8] == 0);
+        let lhs = v.mul(e);
+        let rhs = if u_neg { u.negate() } else { u };
+        assert_eq!(lhs.0, rhs.0);
+    }
+
+    #[test]
+    fn half_gcd_edges_and_random() {
+        assert!(Scalar::ZERO.half_gcd().is_none());
+        let n1 = Scalar::from_bytes(&n_minus_one()).unwrap();
+        let mut two_261 = [0u64; 9];
+        two_261[4] = 0x20;
+        let edges = [
+            Scalar::ONE,
+            scalar_from_u64(2),
+            n1,
+            n1.add(n1),
+            Scalar(two_261),
+            Scalar(two_261).add(n1),
+            Scalar(two_261).add(Scalar::ONE),
+            {
+                let mut b = [0u64; 9];
+                b[8] = 1 << 8;
+                Scalar(b)
+            },
+            scalar_from_u64(1 << 4),
+        ];
+        for e in edges {
+            check_half_gcd(e);
+        }
+        let mut rnd = [0u8; ELEMENT_SIZE];
+        rnd[1] = 0x5a;
+        rnd[17] = 0xff;
+        rnd[40] = 0x81;
+        rnd[65] = 0x7f;
+        check_half_gcd(Scalar::from_bytes(&rnd).unwrap());
+        let mut fa = Scalar::ONE;
+        let mut fb = Scalar::ONE;
+        for _ in 0..370 {
+            let fnxt = fa.add(fb);
+            fa = fb;
+            fb = fnxt;
+        }
+        check_half_gcd(fa);
+    }
+
+    #[test]
+    fn split_261_reconstructs() {
+        let n1 = Scalar::from_bytes(&n_minus_one()).unwrap();
+        let mut rnd = [0u8; ELEMENT_SIZE];
+        rnd[1] = 0x5a;
+        rnd[17] = 0xff;
+        rnd[40] = 0x81;
+        rnd[65] = 0x7f;
+        let mut two_261 = Scalar::ZERO;
+        two_261.0[4] = 0x20;
+        for s in [
+            Scalar::ZERO,
+            Scalar::ONE,
+            n1,
+            Scalar::from_bytes(&rnd).unwrap(),
+        ] {
+            let (w0, w1) = s.split_261();
+            assert!(w0.0[4] < 0x20 && w0.0[5] == 0);
+            assert!(w1.0[4] < 0x10 && w1.0[5] == 0);
+            assert_eq!(w0.add(w1.mul(two_261)).0, s.0);
         }
     }
 }

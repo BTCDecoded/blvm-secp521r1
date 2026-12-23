@@ -225,60 +225,100 @@ impl Jacobian {
 
     #[inline]
     pub(crate) fn is_infinity(self) -> bool {
-        self.infinity || self.z.is_zero()
+        self.infinity || self.z.is_zero_var()
     }
 
     /// Variable-time Jacobian doubling (`dbl-2001-b` for `a = -3`, 3M + 5S).
     #[inline]
-    pub(crate) fn double_var(self) -> Self {
+    pub(crate) fn double_var(mut self) -> Self {
+        self.double_assign();
+        self
+    }
+
+    #[inline]
+    pub(crate) fn double_assign(&mut self) {
         if self.infinity {
-            return JAC_INF;
+            *self = JAC_INF;
+            return;
         }
-        let delta = self.z.sqr();
-        let gamma = self.y.sqr();
-        let beta = self.x.mul(gamma);
-        let alpha = self.x.sub(delta).mul(self.x.add(delta)).mul3();
-        let x = alpha.sqr().sub(beta.mul8());
-        let z = self.y.add(self.z).sqr().sub(gamma).sub(delta);
-        let y = alpha.mul(beta.mul4().sub(x)).sub(gamma.sqr().mul8());
-        Jacobian {
-            x,
-            y,
-            z,
-            infinity: false,
-        }
+        let mut delta = self.z;
+        delta.sqr_assign();
+        let mut gamma = self.y;
+        gamma.sqr_assign();
+        let mut beta = self.x;
+        beta.mul_assign(&gamma);
+        let mut alpha = self.x.sub(delta);
+        alpha.mul_assign(&self.x.add_lazy(delta));
+        alpha = alpha.mul3();
+        let mut x = alpha;
+        x.sqr_assign();
+        x = x.sub(beta.mul8());
+        let mut z = self.y.add_lazy(self.z);
+        z.sqr_assign();
+        z = z.sub(gamma).sub(delta);
+        let mut y = beta.mul4().sub(x);
+        y.mul_assign(&alpha);
+        let mut gamma2 = gamma;
+        gamma2.sqr_assign();
+        y = y.sub(gamma2.mul8());
+        self.x = x;
+        self.y = y;
+        self.z = z;
+        self.infinity = false;
     }
 
     /// Variable-time mixed Jacobian + Affine addition (`madd-2007-bl`, 7M + 4S).
     #[inline]
-    pub(crate) fn add_affine_var(self, b: Affine) -> Self {
+    pub(crate) fn add_affine_var(mut self, b: Affine) -> Self {
+        self.add_affine_assign(b);
+        self
+    }
+
+    #[inline]
+    pub(crate) fn add_affine_assign(&mut self, b: Affine) {
         if self.infinity {
-            return Self::from_affine(b);
+            *self = Self::from_affine(b);
+            return;
         }
-        let z1z1 = self.z.sqr();
-        let u2 = b.x.mul(z1z1);
-        let s2 = b.y.mul(self.z.mul(z1z1));
+        let mut z1z1 = self.z;
+        z1z1.sqr_assign();
+        let mut u2 = b.x;
+        u2.mul_assign(&z1z1);
+        let mut s2 = self.z;
+        s2.mul_assign(&z1z1);
+        s2.mul_assign(&b.y);
         let h = u2.sub(self.x);
         let r = s2.sub(self.y).mul2();
-        if h.is_zero() {
-            if r.is_zero() {
-                return self.double_var();
+        if h.is_zero_var() {
+            if r.is_zero_var() {
+                self.double_assign();
+                return;
             }
-            return JAC_INF;
+            *self = JAC_INF;
+            return;
         }
-        let hh = h.sqr();
+        let mut hh = h;
+        hh.sqr_assign();
         let i = hh.mul4();
-        let j = h.mul(i);
-        let v = self.x.mul(i);
-        let x = r.sqr().sub(j).sub(v.mul2());
-        let y = r.mul(v.sub(x)).sub(self.y.mul(j).mul2());
-        let z = self.z.add(h).sqr().sub(z1z1).sub(hh);
-        Jacobian {
-            x,
-            y,
-            z,
-            infinity: false,
-        }
+        let mut j = h;
+        j.mul_assign(&i);
+        let mut v = self.x;
+        v.mul_assign(&i);
+        let mut x = r;
+        x.sqr_assign();
+        x = x.sub(j).sub(v.mul2());
+        let mut y = v.sub(x);
+        y.mul_assign(&r);
+        let mut yj = j;
+        yj.mul_assign(&self.y);
+        y = y.sub(yj.mul2());
+        let mut z = self.z.add_lazy(h);
+        z.sqr_assign();
+        z = z.sub(z1z1).sub(hh);
+        self.x = x;
+        self.y = y;
+        self.z = z;
+        self.infinity = false;
     }
 
     /// Variable-time Jacobian + Jacobian addition (`add-2007-bl`, 11M + 5S).
@@ -299,8 +339,8 @@ impl Jacobian {
         let s2 = other.y.mul(self.z).mul(z1z1);
         let h = u2.sub(u1);
         let r = s2.sub(s1).mul2();
-        if h.is_zero() {
-            if r.is_zero() {
+        if h.is_zero_var() {
+            if r.is_zero_var() {
                 return self.double_var();
             }
             return JAC_INF;
@@ -310,7 +350,7 @@ impl Jacobian {
         let v = u1.mul(i);
         let x = r.sqr().sub(j).sub(v.mul2());
         let y = r.mul(v.sub(x)).sub(s1.mul(j).mul2());
-        let z = self.z.add(other.z).sqr().sub(z1z1).sub(z2z2).mul(h);
+        let z = self.z.add_lazy(other.z).sqr().sub(z1z1).sub(z2z2).mul(h);
         Jacobian {
             x,
             y,
@@ -337,7 +377,7 @@ impl Jacobian {
         if self.is_infinity() {
             return None;
         }
-        let zinv = self.z.inverse();
+        let zinv = self.z.inverse_var();
         let zinv2 = zinv.sqr();
         Some(Affine {
             x: self.x.mul(zinv2),
@@ -359,7 +399,7 @@ impl Jacobian {
             acc = acc.mul(p.z);
             prods.push(acc);
         }
-        let mut inv_acc = acc.inverse();
+        let mut inv_acc = acc.inverse_var();
         let mut out = alloc::vec![AFFINE_G; n];
         for i in (0..n).rev() {
             let zinv = if i == 0 {
@@ -398,7 +438,7 @@ pub(crate) fn lift_x_with_parity(x: FieldElement, odd: bool) -> Option<Affine> {
 #[inline]
 pub(crate) fn is_on_curve(x: FieldElement, y: FieldElement) -> bool {
     let rhs = x.sqr().sub(FE_THREE).mul(x).add(curve_b());
-    y.sqr().sub(rhs).is_zero()
+    y.sqr().sub(rhs).is_zero_var()
 }
 
 #[inline]

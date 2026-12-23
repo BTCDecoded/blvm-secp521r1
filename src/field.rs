@@ -143,6 +143,17 @@ impl FieldElement {
         r
     }
 
+    /// Limb-wise add without carry. Safe only when both inputs are freshly
+    /// reduced multiply/square outputs and the next use is `mul`/`sqr`.
+    #[inline]
+    pub(crate) fn add_lazy(self, b: Self) -> Self {
+        let mut r = FE_ZERO;
+        for i in 0..LIMBS {
+            r.0[i] = self.0[i] + b.0[i];
+        }
+        r
+    }
+
     #[inline]
     pub(crate) fn sub(self, b: Self) -> Self {
         let mut r = FE_ZERO;
@@ -200,6 +211,7 @@ impl FieldElement {
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub(crate) fn is_zero(self) -> bool {
         self.is_zero_choice().into()
     }
@@ -225,200 +237,152 @@ impl FieldElement {
         (self.0[0] & 1) as u8
     }
 
+    /// Dedicated 45-multiply squaring in GF(2^521 - 1) with sequential running carry.
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn reduce(
-        c0: u128,
-        mut c1: u128,
-        mut c2: u128,
-        mut c3: u128,
-        mut c4: u128,
-        mut c5: u128,
-        mut c6: u128,
-        mut c7: u128,
-        mut c8: u128,
-    ) -> Self {
-        let mut r = FE_ZERO;
-        c1 += c0 >> LIMB_BITS;
-        r.0[0] = (c0 as u64) & LIMB_MASK;
-        c2 += c1 >> LIMB_BITS;
-        r.0[1] = (c1 as u64) & LIMB_MASK;
-        c3 += c2 >> LIMB_BITS;
-        r.0[2] = (c2 as u64) & LIMB_MASK;
-        c4 += c3 >> LIMB_BITS;
-        r.0[3] = (c3 as u64) & LIMB_MASK;
-        c5 += c4 >> LIMB_BITS;
-        r.0[4] = (c4 as u64) & LIMB_MASK;
-        c6 += c5 >> LIMB_BITS;
-        r.0[5] = (c5 as u64) & LIMB_MASK;
-        c7 += c6 >> LIMB_BITS;
-        r.0[6] = (c6 as u64) & LIMB_MASK;
-        c8 += c7 >> LIMB_BITS;
-        r.0[7] = (c7 as u64) & LIMB_MASK;
-        r.0[8] = (c8 as u64) & TOP_MASK;
-        let top = c8 >> TOP_BITS;
-        let wrap = top + (r.0[0] as u128);
-        r.0[0] = (wrap as u64) & LIMB_MASK;
-        r.0[1] += (wrap >> LIMB_BITS) as u64;
-        r
+    pub(crate) fn sqr(mut self) -> Self {
+        self.sqr_assign();
+        self
     }
 
-    /// Dedicated 45-multiply squaring in GF(2^521 - 1).
     #[inline]
-    pub(crate) fn sqr(self) -> Self {
-        let x = self.0;
-        let x0 = x[0] as u128;
-        let x1 = x[1] as u128;
-        let x2 = x[2] as u128;
-        let x3 = x[3] as u128;
-        let x4 = x[4] as u128;
-        let x5 = x[5] as u128;
-        let x6 = x[6] as u128;
-        let x7 = x[7] as u128;
-        let x8 = x[8] as u128;
+    pub(crate) fn sqr_assign(&mut self) {
+        let a0 = self.0[0];
+        let a1 = self.0[1];
+        let a2 = self.0[2];
+        let a3 = self.0[3];
+        let a4 = self.0[4];
+        let a5 = self.0[5];
+        let a6 = self.0[6];
+        let a7 = self.0[7];
+        let a8 = self.0[8];
 
-        let x0_2 = x0 << 1;
-        let x1_2 = x1 << 1;
-        let x2_2 = x2 << 1;
-        let x3_2 = x3 << 1;
+        // Shifts stay in u64 (limbs < 2^62 => << 2 < 2^64) so every
+        // product compiles to a single 64x64->128 multiply.
+        let d0 = a0 << 1;
+        let d1 = a1 << 1;
+        let d2 = a2 << 1;
+        let d3 = a3 << 1;
+        let d5 = a5 << 1;
+        let d6 = a6 << 1;
+        let d7 = a7 << 1;
+        let d8 = a8 << 1;
 
-        let x1_4 = x1 << 2;
-        let x2_4 = x2 << 2;
-        let x3_4 = x3 << 2;
-        let x4_4 = x4 << 2;
-        let x5_4 = x5 << 2;
-        let x6_4 = x6 << 2;
-        let x7_4 = x7 << 2;
+        let q1 = a1 << 2;
+        let q2 = a2 << 2;
+        let q3 = a3 << 2;
+        let q4 = a4 << 2;
+        let q5 = a5 << 2;
+        let q6 = a6 << 2;
+        let q7 = a7 << 2;
 
-        let c0 = x0 * x0 + x1_4 * x8 + x2_4 * x7 + x3_4 * x6 + x4_4 * x5;
-        let c1 = x0_2 * x1 + x2_4 * x8 + x3_4 * x7 + x4_4 * x6 + (x5 << 1) * x5;
-        let c2 = x0_2 * x2 + x1 * x1 + x3_4 * x8 + x4_4 * x7 + x5_4 * x6;
-        let c3 = x0_2 * x3 + x1_2 * x2 + x4_4 * x8 + x5_4 * x7 + (x6 << 1) * x6;
-        let c4 = x0_2 * x4 + x1_2 * x3 + x2 * x2 + x5_4 * x8 + x6_4 * x7;
-        let c5 = x0_2 * x5 + x1_2 * x4 + x2_2 * x3 + x6_4 * x8 + (x7 << 1) * x7;
-        let c6 = x0_2 * x6 + x1_2 * x5 + x2_2 * x4 + x3 * x3 + x7_4 * x8;
-        let c7 = x0_2 * x7 + x1_2 * x6 + x2_2 * x5 + x3_2 * x4 + (x8 << 1) * x8;
-        let c8 = x0_2 * x8 + x1_2 * x7 + x2_2 * x6 + x3_2 * x5 + x4 * x4;
+        let mut c: u128 = (a0 as u128) * (a0 as u128)
+            + (q1 as u128) * (a8 as u128)
+            + (q2 as u128) * (a7 as u128)
+            + (q3 as u128) * (a6 as u128)
+            + (q4 as u128) * (a5 as u128);
+        let mut t0 = (c as u64) & LIMB_MASK;
+        c >>= LIMB_BITS;
 
-        Self::reduce(c0, c1, c2, c3, c4, c5, c6, c7, c8)
+        c += (d0 as u128) * (a1 as u128)
+            + (q2 as u128) * (a8 as u128)
+            + (q3 as u128) * (a7 as u128)
+            + (q4 as u128) * (a6 as u128)
+            + (d5 as u128) * (a5 as u128);
+        let mut t1 = (c as u64) & LIMB_MASK;
+        c >>= LIMB_BITS;
+
+        c += (d0 as u128) * (a2 as u128)
+            + (a1 as u128) * (a1 as u128)
+            + (q3 as u128) * (a8 as u128)
+            + (q4 as u128) * (a7 as u128)
+            + (q5 as u128) * (a6 as u128);
+        let t2 = (c as u64) & LIMB_MASK;
+        c >>= LIMB_BITS;
+
+        c += (d0 as u128) * (a3 as u128)
+            + (d1 as u128) * (a2 as u128)
+            + (q4 as u128) * (a8 as u128)
+            + (q5 as u128) * (a7 as u128)
+            + (d6 as u128) * (a6 as u128);
+        let t3 = (c as u64) & LIMB_MASK;
+        c >>= LIMB_BITS;
+
+        c += (d0 as u128) * (a4 as u128)
+            + (d1 as u128) * (a3 as u128)
+            + (a2 as u128) * (a2 as u128)
+            + (q5 as u128) * (a8 as u128)
+            + (q6 as u128) * (a7 as u128);
+        let t4 = (c as u64) & LIMB_MASK;
+        c >>= LIMB_BITS;
+
+        c += (d0 as u128) * (a5 as u128)
+            + (d1 as u128) * (a4 as u128)
+            + (d2 as u128) * (a3 as u128)
+            + (q6 as u128) * (a8 as u128)
+            + (d7 as u128) * (a7 as u128);
+        let t5 = (c as u64) & LIMB_MASK;
+        c >>= LIMB_BITS;
+
+        c += (d0 as u128) * (a6 as u128)
+            + (d1 as u128) * (a5 as u128)
+            + (d2 as u128) * (a4 as u128)
+            + (a3 as u128) * (a3 as u128)
+            + (q7 as u128) * (a8 as u128);
+        let t6 = (c as u64) & LIMB_MASK;
+        c >>= LIMB_BITS;
+
+        c += (d0 as u128) * (a7 as u128)
+            + (d1 as u128) * (a6 as u128)
+            + (d2 as u128) * (a5 as u128)
+            + (d3 as u128) * (a4 as u128)
+            + (d8 as u128) * (a8 as u128);
+        let t7 = (c as u64) & LIMB_MASK;
+        c >>= LIMB_BITS;
+
+        c += (d0 as u128) * (a8 as u128)
+            + (d1 as u128) * (a7 as u128)
+            + (d2 as u128) * (a6 as u128)
+            + (d3 as u128) * (a5 as u128)
+            + (a4 as u128) * (a4 as u128);
+        let t8 = (c as u64) & TOP_MASK;
+        c >>= TOP_BITS;
+
+        c += t0 as u128;
+        t0 = (c as u64) & LIMB_MASK;
+        t1 += (c >> LIMB_BITS) as u64;
+
+        self.0[0] = t0;
+        self.0[1] = t1;
+        self.0[2] = t2;
+        self.0[3] = t3;
+        self.0[4] = t4;
+        self.0[5] = t5;
+        self.0[6] = t6;
+        self.0[7] = t7;
+        self.0[8] = t8;
     }
 
     #[inline]
     pub(crate) fn sqr_n(mut self, n: usize) -> Self {
         for _ in 0..n {
-            self = self.sqr();
+            self.sqr_assign();
         }
         self
     }
 
+    /// 9x58 multiplication in GF(2^521 - 1) with sequential running carry.
     #[inline]
-    pub(crate) fn mul(self, b: Self) -> Self {
-        let x = self.0;
-        let y = b.0;
-        let y2_1 = (y[1] << 1) as u128;
-        let y2_2 = (y[2] << 1) as u128;
-        let y2_3 = (y[3] << 1) as u128;
-        let y2_4 = (y[4] << 1) as u128;
-        let y2_5 = (y[5] << 1) as u128;
-        let y2_6 = (y[6] << 1) as u128;
-        let y2_7 = (y[7] << 1) as u128;
-        let y2_8 = (y[8] << 1) as u128;
+    pub(crate) fn mul(mut self, b: Self) -> Self {
+        self.mul_assign(&b);
+        self
+    }
 
-        let x0 = x[0] as u128;
-        let x1 = x[1] as u128;
-        let x2 = x[2] as u128;
-        let x3 = x[3] as u128;
-        let x4 = x[4] as u128;
-        let x5 = x[5] as u128;
-        let x6 = x[6] as u128;
-        let x7 = x[7] as u128;
-        let x8 = x[8] as u128;
-
-        let y0 = y[0] as u128;
-        let y1 = y[1] as u128;
-        let y2 = y[2] as u128;
-        let y3 = y[3] as u128;
-        let y4 = y[4] as u128;
-        let y5 = y[5] as u128;
-        let y6 = y[6] as u128;
-        let y7 = y[7] as u128;
-        let y8 = y[8] as u128;
-
-        let c0 = x0 * y0
-            + x1 * y2_8
-            + x2 * y2_7
-            + x3 * y2_6
-            + x4 * y2_5
-            + x5 * y2_4
-            + x6 * y2_3
-            + x7 * y2_2
-            + x8 * y2_1;
-        let c1 = x0 * y1
-            + x1 * y0
-            + x2 * y2_8
-            + x3 * y2_7
-            + x4 * y2_6
-            + x5 * y2_5
-            + x6 * y2_4
-            + x7 * y2_3
-            + x8 * y2_2;
-        let c2 = x0 * y2
-            + x1 * y1
-            + x2 * y0
-            + x3 * y2_8
-            + x4 * y2_7
-            + x5 * y2_6
-            + x6 * y2_5
-            + x7 * y2_4
-            + x8 * y2_3;
-        let c3 = x0 * y3
-            + x1 * y2
-            + x2 * y1
-            + x3 * y0
-            + x4 * y2_8
-            + x5 * y2_7
-            + x6 * y2_6
-            + x7 * y2_5
-            + x8 * y2_4;
-        let c4 = x0 * y4
-            + x1 * y3
-            + x2 * y2
-            + x3 * y1
-            + x4 * y0
-            + x5 * y2_8
-            + x6 * y2_7
-            + x7 * y2_6
-            + x8 * y2_5;
-        let c5 = x0 * y5
-            + x1 * y4
-            + x2 * y3
-            + x3 * y2
-            + x4 * y1
-            + x5 * y0
-            + x6 * y2_8
-            + x7 * y2_7
-            + x8 * y2_6;
-        let c6 = x0 * y6
-            + x1 * y5
-            + x2 * y4
-            + x3 * y3
-            + x4 * y2
-            + x5 * y1
-            + x6 * y0
-            + x7 * y2_8
-            + x8 * y2_7;
-        let c7 = x0 * y7
-            + x1 * y6
-            + x2 * y5
-            + x3 * y4
-            + x4 * y3
-            + x5 * y2
-            + x6 * y1
-            + x7 * y0
-            + x8 * y2_8;
-        let c8 =
-            x0 * y8 + x1 * y7 + x2 * y6 + x3 * y5 + x4 * y4 + x5 * y3 + x6 * y2 + x7 * y1 + x8 * y0;
-        Self::reduce(c0, c1, c2, c3, c4, c5, c6, c7, c8)
+    #[inline]
+    pub(crate) fn mul_assign(&mut self, b: &Self) {
+        // Copy `self` first so `self` and `b` may alias, and so `out` does not
+        // overlap the input limbs while columns are written.
+        let a = self.0;
+        mul_inner(&mut self.0, &a, &b.0);
     }
 
     /// `a^(2^519 − 1)`
@@ -438,15 +402,61 @@ impl FieldElement {
         x512.sqr_n(7).mul(x7)
     }
 
-    /// `a^(p−2) mod p`, or 0 if `a == 0`.
+    /// `a^(p−2) mod p`, or 0 if `a == 0`. Constant-time, for secret paths.
     pub(crate) fn inverse(self) -> Self {
         self.pow2_519m1().sqr_n(2).mul(self)
+    }
+
+    /// Variable-time modular inverse for public verification data.
+    /// Binary extended Euclidean algorithm. Returns 0 if `a == 0`.
+    pub(crate) fn inverse_var(self) -> Self {
+        let mut a = fe_to_u64x9(self);
+        if u64x9_is_zero(&a) {
+            return FE_ZERO;
+        }
+        let mut u = a;
+        let mut v = P_U64X9;
+        let mut x1 = U64X9_ONE;
+        let mut x2 = U64X9_ZERO;
+        while !u64x9_is_one(&u) && !u64x9_is_one(&v) {
+            while (u[0] & 1) == 0 {
+                u64x9_shr1(&mut u);
+                u64x9_half_mod_p(&mut x1);
+            }
+            while (v[0] & 1) == 0 {
+                u64x9_shr1(&mut v);
+                u64x9_half_mod_p(&mut x2);
+            }
+            if u64x9_cmp(&u, &v) >= 0 {
+                u64x9_sub(&mut u, &v);
+                u64x9_sub_mod_p(&mut x1, &x2);
+            } else {
+                u64x9_sub(&mut v, &u);
+                u64x9_sub_mod_p(&mut x2, &x1);
+            }
+        }
+        a = if u64x9_is_one(&u) { x1 } else { x2 };
+        u64x9_to_fe(a)
+    }
+
+    /// Variable-time zero test for public data.
+    #[inline]
+    pub(crate) fn is_zero_var(mut self) -> bool {
+        self.carry();
+        self.carry();
+        let mut acc = self.0[LIMBS - 1] ^ TOP_MASK;
+        let mut zeros = self.0[LIMBS - 1];
+        for i in 0..(LIMBS - 1) {
+            acc |= self.0[i] ^ LIMB_MASK;
+            zeros |= self.0[i];
+        }
+        zeros == 0 || acc == 0
     }
 
     /// Square root mod p (`p ≡ 3 (mod 4)`): `a^((p+1)/4) = a^(2^519)`.
     pub(crate) fn sqrt(self) -> Option<Self> {
         let root = self.sqr_n(519);
-        if !root.sqr().sub(self).is_zero() {
+        if !root.sqr().sub(self).is_zero_var() {
             return None;
         }
         Some(root)
@@ -522,9 +532,270 @@ impl FieldElement {
     }
 }
 
+/// Write `x * y` into `out`. `out` may alias neither input.
+#[inline]
+fn mul_inner(out: &mut [u64; 9], x: &[u64; 9], y: &[u64; 9]) {
+    let a0 = x[0];
+    let a1 = x[1];
+    let a2 = x[2];
+    let a3 = x[3];
+    let a4 = x[4];
+    let a5 = x[5];
+    let a6 = x[6];
+    let a7 = x[7];
+    let a8 = x[8];
+
+    let b0 = y[0];
+    let b1 = y[1];
+    let b2 = y[2];
+    let b3 = y[3];
+    let b4 = y[4];
+    let b5 = y[5];
+    let b6 = y[6];
+    let b7 = y[7];
+    let b8 = y[8];
+
+    let d1 = a1 << 1;
+    let d2 = a2 << 1;
+    let d3 = a3 << 1;
+    let d4 = a4 << 1;
+    let d5 = a5 << 1;
+    let d6 = a6 << 1;
+    let d7 = a7 << 1;
+    let d8 = a8 << 1;
+
+    let mut c: u128 = (a0 as u128) * (b0 as u128)
+        + (d1 as u128) * (b8 as u128)
+        + (d2 as u128) * (b7 as u128)
+        + (d3 as u128) * (b6 as u128)
+        + (d4 as u128) * (b5 as u128)
+        + (d5 as u128) * (b4 as u128)
+        + (d6 as u128) * (b3 as u128)
+        + (d7 as u128) * (b2 as u128)
+        + (d8 as u128) * (b1 as u128);
+    let mut t0 = (c as u64) & LIMB_MASK;
+    c >>= LIMB_BITS;
+
+    c += (a0 as u128) * (b1 as u128)
+        + (a1 as u128) * (b0 as u128)
+        + (d2 as u128) * (b8 as u128)
+        + (d3 as u128) * (b7 as u128)
+        + (d4 as u128) * (b6 as u128)
+        + (d5 as u128) * (b5 as u128)
+        + (d6 as u128) * (b4 as u128)
+        + (d7 as u128) * (b3 as u128)
+        + (d8 as u128) * (b2 as u128);
+    let mut t1 = (c as u64) & LIMB_MASK;
+    c >>= LIMB_BITS;
+
+    c += (a0 as u128) * (b2 as u128)
+        + (a1 as u128) * (b1 as u128)
+        + (a2 as u128) * (b0 as u128)
+        + (d3 as u128) * (b8 as u128)
+        + (d4 as u128) * (b7 as u128)
+        + (d5 as u128) * (b6 as u128)
+        + (d6 as u128) * (b5 as u128)
+        + (d7 as u128) * (b4 as u128)
+        + (d8 as u128) * (b3 as u128);
+    out[2] = (c as u64) & LIMB_MASK;
+    c >>= LIMB_BITS;
+
+    c += (a0 as u128) * (b3 as u128)
+        + (a1 as u128) * (b2 as u128)
+        + (a2 as u128) * (b1 as u128)
+        + (a3 as u128) * (b0 as u128)
+        + (d4 as u128) * (b8 as u128)
+        + (d5 as u128) * (b7 as u128)
+        + (d6 as u128) * (b6 as u128)
+        + (d7 as u128) * (b5 as u128)
+        + (d8 as u128) * (b4 as u128);
+    out[3] = (c as u64) & LIMB_MASK;
+    c >>= LIMB_BITS;
+
+    c += (a0 as u128) * (b4 as u128)
+        + (a1 as u128) * (b3 as u128)
+        + (a2 as u128) * (b2 as u128)
+        + (a3 as u128) * (b1 as u128)
+        + (a4 as u128) * (b0 as u128)
+        + (d5 as u128) * (b8 as u128)
+        + (d6 as u128) * (b7 as u128)
+        + (d7 as u128) * (b6 as u128)
+        + (d8 as u128) * (b5 as u128);
+    out[4] = (c as u64) & LIMB_MASK;
+    c >>= LIMB_BITS;
+
+    c += (a0 as u128) * (b5 as u128)
+        + (a1 as u128) * (b4 as u128)
+        + (a2 as u128) * (b3 as u128)
+        + (a3 as u128) * (b2 as u128)
+        + (a4 as u128) * (b1 as u128)
+        + (a5 as u128) * (b0 as u128)
+        + (d6 as u128) * (b8 as u128)
+        + (d7 as u128) * (b7 as u128)
+        + (d8 as u128) * (b6 as u128);
+    out[5] = (c as u64) & LIMB_MASK;
+    c >>= LIMB_BITS;
+
+    c += (a0 as u128) * (b6 as u128)
+        + (a1 as u128) * (b5 as u128)
+        + (a2 as u128) * (b4 as u128)
+        + (a3 as u128) * (b3 as u128)
+        + (a4 as u128) * (b2 as u128)
+        + (a5 as u128) * (b1 as u128)
+        + (a6 as u128) * (b0 as u128)
+        + (d7 as u128) * (b8 as u128)
+        + (d8 as u128) * (b7 as u128);
+    out[6] = (c as u64) & LIMB_MASK;
+    c >>= LIMB_BITS;
+
+    c += (a0 as u128) * (b7 as u128)
+        + (a1 as u128) * (b6 as u128)
+        + (a2 as u128) * (b5 as u128)
+        + (a3 as u128) * (b4 as u128)
+        + (a4 as u128) * (b3 as u128)
+        + (a5 as u128) * (b2 as u128)
+        + (a6 as u128) * (b1 as u128)
+        + (a7 as u128) * (b0 as u128)
+        + (d8 as u128) * (b8 as u128);
+    out[7] = (c as u64) & LIMB_MASK;
+    c >>= LIMB_BITS;
+
+    c += (a0 as u128) * (b8 as u128)
+        + (a1 as u128) * (b7 as u128)
+        + (a2 as u128) * (b6 as u128)
+        + (a3 as u128) * (b5 as u128)
+        + (a4 as u128) * (b4 as u128)
+        + (a5 as u128) * (b3 as u128)
+        + (a6 as u128) * (b2 as u128)
+        + (a7 as u128) * (b1 as u128)
+        + (a8 as u128) * (b0 as u128);
+    out[8] = (c as u64) & TOP_MASK;
+    c >>= TOP_BITS;
+
+    c += t0 as u128;
+    t0 = (c as u64) & LIMB_MASK;
+    t1 += (c >> LIMB_BITS) as u64;
+    out[0] = t0;
+    out[1] = t1;
+}
+
 #[inline]
 pub(crate) const fn curve_b() -> FieldElement {
     FE_CURVE_B
+}
+
+const U64X9_ZERO: [u64; 9] = [0; 9];
+const U64X9_ONE: [u64; 9] = [1, 0, 0, 0, 0, 0, 0, 0, 0];
+/// `p = 2^521 - 1` as nine little-endian 64-bit limbs.
+const P_U64X9: [u64; 9] = [
+    u64::MAX,
+    u64::MAX,
+    u64::MAX,
+    u64::MAX,
+    u64::MAX,
+    u64::MAX,
+    u64::MAX,
+    u64::MAX,
+    0x1ff,
+];
+
+fn fe_to_u64x9(fe: FieldElement) -> [u64; 9] {
+    let b = fe.to_bytes();
+    let mut out = [0u64; 9];
+    for i in 0..8 {
+        let start = 66 - 8 * (i + 1);
+        out[i] = u64::from_be_bytes(b[start..start + 8].try_into().unwrap());
+    }
+    out[8] = u16::from_be_bytes([b[0], b[1]]) as u64;
+    out
+}
+
+fn u64x9_to_fe(limbs: [u64; 9]) -> FieldElement {
+    // Repack 9×64-bit integer limbs into the 9×58-bit field representation.
+    let w0 = limbs[0];
+    let w1 = limbs[1];
+    let w2 = limbs[2];
+    let w3 = limbs[3];
+    let w4 = limbs[4];
+    let w5 = limbs[5];
+    let w6 = limbs[6];
+    let w7 = limbs[7];
+    let w8 = limbs[8];
+    let l0 = w0 & LIMB_MASK;
+    let l1 = ((w0 >> 58) | (w1 << 6)) & LIMB_MASK;
+    let l2 = ((w1 >> 52) | (w2 << 12)) & LIMB_MASK;
+    let l3 = ((w2 >> 46) | (w3 << 18)) & LIMB_MASK;
+    let l4 = ((w3 >> 40) | (w4 << 24)) & LIMB_MASK;
+    let l5 = ((w4 >> 34) | (w5 << 30)) & LIMB_MASK;
+    let l6 = ((w5 >> 28) | (w6 << 36)) & LIMB_MASK;
+    let l7 = ((w6 >> 22) | (w7 << 42)) & LIMB_MASK;
+    let l8 = (w7 >> 16) | (w8 << 48);
+    FieldElement([l0, l1, l2, l3, l4, l5, l6, l7, l8])
+}
+
+#[inline]
+fn u64x9_is_zero(a: &[u64; 9]) -> bool {
+    a.iter().all(|&x| x == 0)
+}
+
+#[inline]
+fn u64x9_is_one(a: &[u64; 9]) -> bool {
+    a[0] == 1 && a[1..].iter().all(|&x| x == 0)
+}
+
+fn u64x9_cmp(a: &[u64; 9], b: &[u64; 9]) -> i8 {
+    for i in (0..9).rev() {
+        if a[i] > b[i] {
+            return 1;
+        }
+        if a[i] < b[i] {
+            return -1;
+        }
+    }
+    0
+}
+
+fn u64x9_shr1(a: &mut [u64; 9]) {
+    for i in 0..8 {
+        a[i] = (a[i] >> 1) | (a[i + 1] << 63);
+    }
+    a[8] >>= 1;
+}
+
+fn u64x9_sub(a: &mut [u64; 9], b: &[u64; 9]) {
+    let mut borrow = 0u64;
+    for i in 0..9 {
+        let (d, b1) = a[i].overflowing_sub(b[i]);
+        let (d, b2) = d.overflowing_sub(borrow);
+        a[i] = d;
+        borrow = (b1 | b2) as u64;
+    }
+}
+
+fn u64x9_add(a: &mut [u64; 9], b: &[u64; 9]) {
+    let mut carry = 0u64;
+    for i in 0..9 {
+        let (s, c1) = a[i].overflowing_add(b[i]);
+        let (s, c2) = s.overflowing_add(carry);
+        a[i] = s;
+        carry = (c1 | c2) as u64;
+    }
+}
+
+fn u64x9_sub_mod_p(a: &mut [u64; 9], b: &[u64; 9]) {
+    if u64x9_cmp(a, b) >= 0 {
+        u64x9_sub(a, b);
+    } else {
+        u64x9_add(a, &P_U64X9);
+        u64x9_sub(a, b);
+    }
+}
+
+fn u64x9_half_mod_p(a: &mut [u64; 9]) {
+    if (a[0] & 1) != 0 {
+        u64x9_add(a, &P_U64X9);
+    }
+    u64x9_shr1(a);
 }
 
 #[cfg(test)]
@@ -597,7 +868,20 @@ mod tests {
         );
         let prod = two.mul(two.inverse());
         assert_eq!(prod.to_bytes(), FE_ONE.to_bytes());
+        assert_eq!(two.mul(two.inverse_var()).to_bytes(), FE_ONE.to_bytes());
+        assert_eq!(FE_GX.mul(FE_GX.inverse_var()).to_bytes(), FE_ONE.to_bytes());
         assert_eq!(FE_ONE.inverse().to_bytes(), FE_ONE.to_bytes());
+        assert_eq!(FE_ONE.inverse_var().to_bytes(), FE_ONE.to_bytes());
+        assert!(FE_ZERO.inverse_var().is_zero());
+        let pm1_inv = FieldElement::from_bytes(&p_minus_one()).unwrap();
+        assert_eq!(
+            pm1_inv.mul(pm1_inv.inverse_var()).to_bytes(),
+            FE_ONE.to_bytes()
+        );
+        assert_eq!(
+            pm1_inv.inverse_var().to_bytes(),
+            pm1_inv.inverse().to_bytes()
+        );
         let five = fe(5);
         assert!(five.add(five.negate()).is_zero());
         let pm1 = FieldElement::from_bytes(&p_minus_one()).unwrap();
