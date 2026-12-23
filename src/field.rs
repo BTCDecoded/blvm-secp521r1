@@ -143,15 +143,111 @@ impl FieldElement {
         r
     }
 
-    /// Limb-wise add without carry. Safe only when both inputs are freshly
-    /// reduced multiply/square outputs and the next use is `mul`/`sqr`.
+    /// Fused `dst = carry(a + k_p*p - (b << sh_b))` in a single pass (`mag(dst) = 1`).
     #[inline]
-    pub(crate) fn add_lazy(self, b: Self) -> Self {
-        let mut r = FE_ZERO;
-        for i in 0..LIMBS {
-            r.0[i] = self.0[i] + b.0[i];
+    pub(crate) fn sub_shl_carry_into(dst: &mut Self, a: &Self, b: &Self, sh_b: u32, k_p: u64) {
+        let kp_limb = k_p * LIMB_MASK;
+        let mut c = 0u64;
+        for i in 0..(LIMBS - 1) {
+            let v = a.0[i] + kp_limb - (b.0[i] << sh_b) + c;
+            c = v >> LIMB_BITS;
+            dst.0[i] = v & LIMB_MASK;
         }
-        r
+        let v = a.0[LIMBS - 1] + k_p * TOP_MASK - (b.0[LIMBS - 1] << sh_b) + c;
+        dst.0[LIMBS - 1] = v & TOP_MASK;
+        dst.0[0] += v >> TOP_BITS;
+    }
+
+    /// Fused `dst = carry(a + k_p*p - b - (c_fe << sh_c))` in a single pass (`mag(dst) = 1`).
+    #[inline]
+    pub(crate) fn sub_two_shl_carry_into(
+        dst: &mut Self,
+        a: &Self,
+        b: &Self,
+        c_fe: &Self,
+        sh_c: u32,
+        k_p: u64,
+    ) {
+        let kp_limb = k_p * LIMB_MASK;
+        let mut carry = 0u64;
+        for i in 0..(LIMBS - 1) {
+            let v = a.0[i] + kp_limb - b.0[i] - (c_fe.0[i] << sh_c) + carry;
+            carry = v >> LIMB_BITS;
+            dst.0[i] = v & LIMB_MASK;
+        }
+        let v =
+            a.0[LIMBS - 1] + k_p * TOP_MASK - b.0[LIMBS - 1] - (c_fe.0[LIMBS - 1] << sh_c) + carry;
+        dst.0[LIMBS - 1] = v & TOP_MASK;
+        dst.0[0] += v >> TOP_BITS;
+    }
+
+    /// Limb-wise negate without carry (`k_p*p - self`).
+    #[inline]
+    pub(crate) fn negate_ref_lazy(&self, k_p: u64) -> Self {
+        let mut r = [0u64; LIMBS];
+        let kp_limb = k_p * LIMB_MASK;
+        for i in 0..(LIMBS - 1) {
+            r[i] = kp_limb - self.0[i];
+        }
+        r[LIMBS - 1] = k_p * TOP_MASK - self.0[LIMBS - 1];
+        FieldElement(r)
+    }
+
+    /// Limb-wise add by reference without carry (`mag(out) = mag(a) + mag(b)`).
+    #[inline]
+    pub(crate) fn add_ref_lazy(&self, b: &Self) -> Self {
+        let mut r = [0u64; LIMBS];
+        for i in 0..LIMBS {
+            r[i] = self.0[i] + b.0[i];
+        }
+        FieldElement(r)
+    }
+
+    /// Limb-wise subtract without carry: `self + k_p * p - b`.
+    /// Requires `k_p >= mag(b) + 1` (e.g. `k_p = 2` when `b` has `mag = 1`).
+    /// Output has `mag(out) <= mag(self) + k_p`.
+    #[inline]
+    pub(crate) fn sub_ref_lazy(&self, b: &Self, k_p: u64) -> Self {
+        let mut r = [0u64; LIMBS];
+        let kp_limb = k_p * LIMB_MASK;
+        for i in 0..(LIMBS - 1) {
+            r[i] = self.0[i] + kp_limb - b.0[i];
+        }
+        r[LIMBS - 1] = self.0[LIMBS - 1] + k_p * TOP_MASK - b.0[LIMBS - 1];
+        FieldElement(r)
+    }
+
+    /// Limb-wise double subtract without carry: `self + k_p * p - b - c`.
+    /// Requires `k_p >= mag(b) + mag(c) + 1`.
+    #[inline]
+    pub(crate) fn sub_two_ref_lazy(&self, b: &Self, c: &Self, k_p: u64) -> Self {
+        let mut r = [0u64; LIMBS];
+        let kp_limb = k_p * LIMB_MASK;
+        for i in 0..(LIMBS - 1) {
+            r[i] = self.0[i] + kp_limb - b.0[i] - c.0[i];
+        }
+        r[LIMBS - 1] = self.0[LIMBS - 1] + k_p * TOP_MASK - b.0[LIMBS - 1] - c.0[LIMBS - 1];
+        FieldElement(r)
+    }
+
+    /// Limb-wise multiply by small integer `k` without carry (`mag(out) = k * mag(self)`).
+    #[inline]
+    pub(crate) fn mul_int_ref_lazy(&self, k: u64) -> Self {
+        let mut r = [0u64; LIMBS];
+        for i in 0..LIMBS {
+            r[i] = self.0[i] * k;
+        }
+        FieldElement(r)
+    }
+
+    /// Limb-wise left shift without carry (`mag(out) = (1 << shift) * mag(self)`).
+    #[inline]
+    pub(crate) fn shl_ref_lazy(&self, shift: u32) -> Self {
+        let mut r = [0u64; LIMBS];
+        for i in 0..LIMBS {
+            r[i] = self.0[i] << shift;
+        }
+        FieldElement(r)
     }
 
     #[inline]
@@ -200,6 +296,7 @@ impl FieldElement {
         r
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn mul8(self) -> Self {
         let mut r = FE_ZERO;
@@ -239,150 +336,44 @@ impl FieldElement {
 
     /// Dedicated 45-multiply squaring in GF(2^521 - 1) with sequential running carry.
     #[inline]
-    pub(crate) fn sqr(mut self) -> Self {
-        self.sqr_assign();
-        self
+    pub(crate) fn sqr(self) -> Self {
+        FieldElement(sqr_ref_inner(&self.0))
     }
 
-    #[inline(always)]
-    pub(crate) fn sqr_assign(&mut self) {
-        let a0 = self.0[0];
-        let a1 = self.0[1];
-        let a2 = self.0[2];
-        let a3 = self.0[3];
-        let a4 = self.0[4];
-        let a5 = self.0[5];
-        let a6 = self.0[6];
-        let a7 = self.0[7];
-        let a8 = self.0[8];
-
-        // Shifts stay in u64 (limbs < 2^62 => << 2 < 2^64) so every
-        // product compiles to a single 64x64->128 multiply.
-        let d0 = a0 << 1;
-        let d1 = a1 << 1;
-        let d2 = a2 << 1;
-        let d3 = a3 << 1;
-        let d5 = a5 << 1;
-        let d6 = a6 << 1;
-        let d7 = a7 << 1;
-        let d8 = a8 << 1;
-
-        let q1 = a1 << 2;
-        let q2 = a2 << 2;
-        let q3 = a3 << 2;
-        let q4 = a4 << 2;
-        let q5 = a5 << 2;
-        let q6 = a6 << 2;
-        let q7 = a7 << 2;
-
-        let mut c: u128 = (a0 as u128) * (a0 as u128)
-            + (q1 as u128) * (a8 as u128)
-            + (q2 as u128) * (a7 as u128)
-            + (q3 as u128) * (a6 as u128)
-            + (q4 as u128) * (a5 as u128);
-        let mut t0 = (c as u64) & LIMB_MASK;
-        c >>= LIMB_BITS;
-
-        c += (d0 as u128) * (a1 as u128)
-            + (q2 as u128) * (a8 as u128)
-            + (q3 as u128) * (a7 as u128)
-            + (q4 as u128) * (a6 as u128)
-            + (d5 as u128) * (a5 as u128);
-        let mut t1 = (c as u64) & LIMB_MASK;
-        c >>= LIMB_BITS;
-
-        c += (d0 as u128) * (a2 as u128)
-            + (a1 as u128) * (a1 as u128)
-            + (q3 as u128) * (a8 as u128)
-            + (q4 as u128) * (a7 as u128)
-            + (q5 as u128) * (a6 as u128);
-        let t2 = (c as u64) & LIMB_MASK;
-        c >>= LIMB_BITS;
-
-        c += (d0 as u128) * (a3 as u128)
-            + (d1 as u128) * (a2 as u128)
-            + (q4 as u128) * (a8 as u128)
-            + (q5 as u128) * (a7 as u128)
-            + (d6 as u128) * (a6 as u128);
-        let t3 = (c as u64) & LIMB_MASK;
-        c >>= LIMB_BITS;
-
-        c += (d0 as u128) * (a4 as u128)
-            + (d1 as u128) * (a3 as u128)
-            + (a2 as u128) * (a2 as u128)
-            + (q5 as u128) * (a8 as u128)
-            + (q6 as u128) * (a7 as u128);
-        let t4 = (c as u64) & LIMB_MASK;
-        c >>= LIMB_BITS;
-
-        c += (d0 as u128) * (a5 as u128)
-            + (d1 as u128) * (a4 as u128)
-            + (d2 as u128) * (a3 as u128)
-            + (q6 as u128) * (a8 as u128)
-            + (d7 as u128) * (a7 as u128);
-        let t5 = (c as u64) & LIMB_MASK;
-        c >>= LIMB_BITS;
-
-        c += (d0 as u128) * (a6 as u128)
-            + (d1 as u128) * (a5 as u128)
-            + (d2 as u128) * (a4 as u128)
-            + (a3 as u128) * (a3 as u128)
-            + (q7 as u128) * (a8 as u128);
-        let t6 = (c as u64) & LIMB_MASK;
-        c >>= LIMB_BITS;
-
-        c += (d0 as u128) * (a7 as u128)
-            + (d1 as u128) * (a6 as u128)
-            + (d2 as u128) * (a5 as u128)
-            + (d3 as u128) * (a4 as u128)
-            + (d8 as u128) * (a8 as u128);
-        let t7 = (c as u64) & LIMB_MASK;
-        c >>= LIMB_BITS;
-
-        c += (d0 as u128) * (a8 as u128)
-            + (d1 as u128) * (a7 as u128)
-            + (d2 as u128) * (a6 as u128)
-            + (d3 as u128) * (a5 as u128)
-            + (a4 as u128) * (a4 as u128);
-        let t8 = (c as u64) & TOP_MASK;
-        c >>= TOP_BITS;
-
-        c += t0 as u128;
-        t0 = (c as u64) & LIMB_MASK;
-        t1 += (c >> LIMB_BITS) as u64;
-
-        self.0[0] = t0;
-        self.0[1] = t1;
-        self.0[2] = t2;
-        self.0[3] = t3;
-        self.0[4] = t4;
-        self.0[5] = t5;
-        self.0[6] = t6;
-        self.0[7] = t7;
-        self.0[8] = t8;
+    #[inline]
+    pub(crate) fn sqr_ref(&self) -> Self {
+        FieldElement(sqr_ref_inner(&self.0))
     }
 
     #[inline]
     pub(crate) fn sqr_n(mut self, n: usize) -> Self {
-        for _ in 0..n {
-            self.sqr_assign();
+        #[cfg(all(feature = "std", target_arch = "x86_64", has_stable_avx512))]
+        if let Some(res) = crate::ecmult_ifma::try_sqr_n_ifma(&self, n) {
+            return res;
         }
-        self
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
+        {
+            crate::field_x86_64::sqr_n_asm(&mut self.0, n);
+            self
+        }
+        #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+        {
+            for _ in 0..n {
+                sqr_inner(&mut self.0);
+            }
+            self
+        }
     }
 
     /// 9x58 multiplication in GF(2^521 - 1) with sequential running carry.
     #[inline]
-    pub(crate) fn mul(mut self, b: Self) -> Self {
-        self.mul_assign(&b);
-        self
+    pub(crate) fn mul(self, b: Self) -> Self {
+        FieldElement(mul_ref_inner(&self.0, &b.0))
     }
 
-    #[inline(always)]
-    pub(crate) fn mul_assign(&mut self, b: &Self) {
-        // Copy `self` first so `self` and `b` may alias, and so `out` does not
-        // overlap the input limbs while columns are written.
-        let a = self.0;
-        mul_inner(&mut self.0, &a, &b.0);
+    #[inline]
+    pub(crate) fn mul_ref(&self, b: &Self) -> Self {
+        FieldElement(mul_ref_inner(&self.0, &b.0))
     }
 
     /// `a^(2^519 − 1)`
@@ -416,14 +407,25 @@ impl FieldElement {
 
     /// Variable-time zero test for public data.
     #[inline]
-    pub(crate) fn is_zero_var(mut self) -> bool {
-        self.carry();
-        self.carry();
-        let mut acc = self.0[LIMBS - 1] ^ TOP_MASK;
-        let mut zeros = self.0[LIMBS - 1];
+    pub(crate) fn is_zero_var(self) -> bool {
+        self.is_zero_var_ref()
+    }
+
+    /// Variable-time zero test by reference with single-carry early exit.
+    /// Valid for any unreduced field element with `mag < 2^57`.
+    #[inline]
+    pub(crate) fn is_zero_var_ref(&self) -> bool {
+        let mut t = *self;
+        t.carry();
+        let l0 = t.0[0];
+        if l0 != 0 && l0 != LIMB_MASK {
+            return false;
+        }
+        let mut acc = t.0[LIMBS - 1] ^ TOP_MASK;
+        let mut zeros = t.0[LIMBS - 1];
         for i in 0..(LIMBS - 1) {
-            acc |= self.0[i] ^ LIMB_MASK;
-            zeros |= self.0[i];
+            acc |= t.0[i] ^ LIMB_MASK;
+            zeros |= t.0[i];
         }
         zeros == 0 || acc == 0
     }
@@ -435,6 +437,23 @@ impl FieldElement {
             return None;
         }
         Some(root)
+    }
+
+    /// Simultaneous pair of square roots mod p for two independent field elements.
+    pub(crate) fn sqrt_pair(a: Self, b: Self) -> Option<(Self, Self)> {
+        #[cfg(all(feature = "std", target_arch = "x86_64", has_stable_avx512))]
+        let (ra, rb) = if let Some(pair) = crate::ecmult_ifma::try_sqr_n_2x_ifma(&a, &b, 519) {
+            pair
+        } else {
+            (a.sqr_n(519), b.sqr_n(519))
+        };
+        #[cfg(not(all(feature = "std", target_arch = "x86_64", has_stable_avx512)))]
+        let (ra, rb) = (a.sqr_n(519), b.sqr_n(519));
+
+        if !ra.sqr().sub(a).is_zero_var() || !rb.sqr().sub(b).is_zero_var() {
+            return None;
+        }
+        Some((ra, rb))
     }
 
     /// Decode a canonical 66-byte big-endian field element (`< 2^521 - 1`).
@@ -507,9 +526,146 @@ impl FieldElement {
     }
 }
 
-/// Write `x * y` into `out`. `out` may alias neither input.
+/// 45-multiply squaring kernel in GF(2^521 - 1).
+#[cfg(any(test, not(all(feature = "std", target_arch = "x86_64"))))]
 #[inline(always)]
-fn mul_inner(out: &mut [u64; 9], x: &[u64; 9], y: &[u64; 9]) {
+fn sqr_limbs_portable(a: &[u64; 9]) -> [u64; 9] {
+    let a0 = a[0];
+    let a1 = a[1];
+    let a2 = a[2];
+    let a3 = a[3];
+    let a4 = a[4];
+    let a5 = a[5];
+    let a6 = a[6];
+    let a7 = a[7];
+    let a8 = a[8];
+
+    // Shifts stay in u64 (limbs < 2^62 => << 2 < 2^64) so every
+    // product compiles to a single 64x64->128 multiply.
+    let d0 = a0 << 1;
+    let d1 = a1 << 1;
+    let d2 = a2 << 1;
+    let d3 = a3 << 1;
+    let d5 = a5 << 1;
+    let d6 = a6 << 1;
+    let d7 = a7 << 1;
+    let d8 = a8 << 1;
+
+    let q1 = a1 << 2;
+    let q2 = a2 << 2;
+    let q3 = a3 << 2;
+    let q4 = a4 << 2;
+    let q5 = a5 << 2;
+    let q6 = a6 << 2;
+    let q7 = a7 << 2;
+
+    let mut c: u128 = (a0 as u128) * (a0 as u128)
+        + (q1 as u128) * (a8 as u128)
+        + (q2 as u128) * (a7 as u128)
+        + (q3 as u128) * (a6 as u128)
+        + (q4 as u128) * (a5 as u128);
+    let mut t0 = (c as u64) & LIMB_MASK;
+    c >>= LIMB_BITS;
+
+    c += (d0 as u128) * (a1 as u128)
+        + (q2 as u128) * (a8 as u128)
+        + (q3 as u128) * (a7 as u128)
+        + (q4 as u128) * (a6 as u128)
+        + (d5 as u128) * (a5 as u128);
+    let mut t1 = (c as u64) & LIMB_MASK;
+    c >>= LIMB_BITS;
+
+    c += (d0 as u128) * (a2 as u128)
+        + (a1 as u128) * (a1 as u128)
+        + (q3 as u128) * (a8 as u128)
+        + (q4 as u128) * (a7 as u128)
+        + (q5 as u128) * (a6 as u128);
+    let t2 = (c as u64) & LIMB_MASK;
+    c >>= LIMB_BITS;
+
+    c += (d0 as u128) * (a3 as u128)
+        + (d1 as u128) * (a2 as u128)
+        + (q4 as u128) * (a8 as u128)
+        + (q5 as u128) * (a7 as u128)
+        + (d6 as u128) * (a6 as u128);
+    let t3 = (c as u64) & LIMB_MASK;
+    c >>= LIMB_BITS;
+
+    c += (d0 as u128) * (a4 as u128)
+        + (d1 as u128) * (a3 as u128)
+        + (a2 as u128) * (a2 as u128)
+        + (q5 as u128) * (a8 as u128)
+        + (q6 as u128) * (a7 as u128);
+    let t4 = (c as u64) & LIMB_MASK;
+    c >>= LIMB_BITS;
+
+    c += (d0 as u128) * (a5 as u128)
+        + (d1 as u128) * (a4 as u128)
+        + (d2 as u128) * (a3 as u128)
+        + (q6 as u128) * (a8 as u128)
+        + (d7 as u128) * (a7 as u128);
+    let t5 = (c as u64) & LIMB_MASK;
+    c >>= LIMB_BITS;
+
+    c += (d0 as u128) * (a6 as u128)
+        + (d1 as u128) * (a5 as u128)
+        + (d2 as u128) * (a4 as u128)
+        + (a3 as u128) * (a3 as u128)
+        + (q7 as u128) * (a8 as u128);
+    let t6 = (c as u64) & LIMB_MASK;
+    c >>= LIMB_BITS;
+
+    c += (d0 as u128) * (a7 as u128)
+        + (d1 as u128) * (a6 as u128)
+        + (d2 as u128) * (a5 as u128)
+        + (d3 as u128) * (a4 as u128)
+        + (d8 as u128) * (a8 as u128);
+    let t7 = (c as u64) & LIMB_MASK;
+    c >>= LIMB_BITS;
+
+    c += (d0 as u128) * (a8 as u128)
+        + (d1 as u128) * (a7 as u128)
+        + (d2 as u128) * (a6 as u128)
+        + (d3 as u128) * (a5 as u128)
+        + (a4 as u128) * (a4 as u128);
+    let t8 = (c as u64) & TOP_MASK;
+    c >>= TOP_BITS;
+
+    c += t0 as u128;
+    t0 = (c as u64) & LIMB_MASK;
+    t1 += (c >> LIMB_BITS) as u64;
+
+    [t0, t1, t2, t3, t4, t5, t6, t7, t8]
+}
+
+/// Out-of-line in-place squaring in GF(2^521 - 1).
+#[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+#[inline(never)]
+fn sqr_inner(a: &mut [u64; 9]) {
+    *a = sqr_limbs_portable(a);
+}
+
+/// Out-of-line out-of-place squaring in GF(2^521 - 1).
+#[inline(always)]
+fn sqr_ref_inner(a: &[u64; 9]) -> [u64; 9] {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        crate::field_x86_64::sqr_ref_x86(a)
+    }
+    #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+    {
+        #[inline(never)]
+        fn sqr_portable_outline(a: &[u64; 9]) -> [u64; 9] {
+            sqr_limbs_portable(a)
+        }
+        sqr_portable_outline(a)
+    }
+}
+
+/// 9x58 multiplication kernel in GF(2^521 - 1).
+#[cfg(any(test, not(all(feature = "std", target_arch = "x86_64"))))]
+#[inline(always)]
+fn mul_limbs_portable(x: &[u64; 9], y: &[u64; 9]) -> [u64; 9] {
     let a0 = x[0];
     let a1 = x[1];
     let a2 = x[2];
@@ -572,7 +728,7 @@ fn mul_inner(out: &mut [u64; 9], x: &[u64; 9], y: &[u64; 9]) {
         + (d6 as u128) * (b5 as u128)
         + (d7 as u128) * (b4 as u128)
         + (d8 as u128) * (b3 as u128);
-    out[2] = (c as u64) & LIMB_MASK;
+    let t2 = (c as u64) & LIMB_MASK;
     c >>= LIMB_BITS;
 
     c += (a0 as u128) * (b3 as u128)
@@ -584,7 +740,7 @@ fn mul_inner(out: &mut [u64; 9], x: &[u64; 9], y: &[u64; 9]) {
         + (d6 as u128) * (b6 as u128)
         + (d7 as u128) * (b5 as u128)
         + (d8 as u128) * (b4 as u128);
-    out[3] = (c as u64) & LIMB_MASK;
+    let t3 = (c as u64) & LIMB_MASK;
     c >>= LIMB_BITS;
 
     c += (a0 as u128) * (b4 as u128)
@@ -596,7 +752,7 @@ fn mul_inner(out: &mut [u64; 9], x: &[u64; 9], y: &[u64; 9]) {
         + (d6 as u128) * (b7 as u128)
         + (d7 as u128) * (b6 as u128)
         + (d8 as u128) * (b5 as u128);
-    out[4] = (c as u64) & LIMB_MASK;
+    let t4 = (c as u64) & LIMB_MASK;
     c >>= LIMB_BITS;
 
     c += (a0 as u128) * (b5 as u128)
@@ -608,7 +764,7 @@ fn mul_inner(out: &mut [u64; 9], x: &[u64; 9], y: &[u64; 9]) {
         + (d6 as u128) * (b8 as u128)
         + (d7 as u128) * (b7 as u128)
         + (d8 as u128) * (b6 as u128);
-    out[5] = (c as u64) & LIMB_MASK;
+    let t5 = (c as u64) & LIMB_MASK;
     c >>= LIMB_BITS;
 
     c += (a0 as u128) * (b6 as u128)
@@ -620,7 +776,7 @@ fn mul_inner(out: &mut [u64; 9], x: &[u64; 9], y: &[u64; 9]) {
         + (a6 as u128) * (b0 as u128)
         + (d7 as u128) * (b8 as u128)
         + (d8 as u128) * (b7 as u128);
-    out[6] = (c as u64) & LIMB_MASK;
+    let t6 = (c as u64) & LIMB_MASK;
     c >>= LIMB_BITS;
 
     c += (a0 as u128) * (b7 as u128)
@@ -632,7 +788,7 @@ fn mul_inner(out: &mut [u64; 9], x: &[u64; 9], y: &[u64; 9]) {
         + (a6 as u128) * (b1 as u128)
         + (a7 as u128) * (b0 as u128)
         + (d8 as u128) * (b8 as u128);
-    out[7] = (c as u64) & LIMB_MASK;
+    let t7 = (c as u64) & LIMB_MASK;
     c >>= LIMB_BITS;
 
     c += (a0 as u128) * (b8 as u128)
@@ -644,14 +800,30 @@ fn mul_inner(out: &mut [u64; 9], x: &[u64; 9], y: &[u64; 9]) {
         + (a6 as u128) * (b2 as u128)
         + (a7 as u128) * (b1 as u128)
         + (a8 as u128) * (b0 as u128);
-    out[8] = (c as u64) & TOP_MASK;
+    let t8 = (c as u64) & TOP_MASK;
     c >>= TOP_BITS;
 
     c += t0 as u128;
     t0 = (c as u64) & LIMB_MASK;
     t1 += (c >> LIMB_BITS) as u64;
-    out[0] = t0;
-    out[1] = t1;
+    [t0, t1, t2, t3, t4, t5, t6, t7, t8]
+}
+
+/// Out-of-line out-of-place `a * b` in GF(2^521 - 1).
+#[inline(always)]
+fn mul_ref_inner(x: &[u64; 9], y: &[u64; 9]) -> [u64; 9] {
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    {
+        crate::field_x86_64::mul_ref_x86(x, y)
+    }
+    #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
+    {
+        #[inline(never)]
+        fn mul_portable_outline(x: &[u64; 9], y: &[u64; 9]) -> [u64; 9] {
+            mul_limbs_portable(x, y)
+        }
+        mul_portable_outline(x, y)
+    }
 }
 
 #[inline]
@@ -773,5 +945,54 @@ mod tests {
     fn zero_inverse_is_zero_and_sqrt_zero_is_zero() {
         assert!(FE_ZERO.inverse().is_zero());
         assert!(FE_ZERO.sqrt().unwrap().is_zero());
+    }
+
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[test]
+    fn x86_64_asm_matches_portable_including_high_magnitude() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || -> u64 {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            s
+        };
+        // Max magnitude = 8 edge case.
+        let max8 = [
+            8 * LIMB_MASK,
+            8 * LIMB_MASK,
+            8 * LIMB_MASK,
+            8 * LIMB_MASK,
+            8 * LIMB_MASK,
+            8 * LIMB_MASK,
+            8 * LIMB_MASK,
+            8 * LIMB_MASK,
+            8 * TOP_MASK,
+        ];
+        let mut out = [0u64; 9];
+        crate::field_x86_64::mul_asm(&mut out, &max8, &max8);
+        assert_eq!(out, mul_limbs_portable(&max8, &max8));
+        crate::field_x86_64::sqr_asm(&mut out, &max8);
+        assert_eq!(out, sqr_limbs_portable(&max8));
+
+        for iter in 0..2000 {
+            let mag = (iter % 8) as u64 + 1;
+            let mut a = [0u64; 9];
+            let mut b = [0u64; 9];
+            for i in 0..8 {
+                a[i] = (next() & LIMB_MASK) * mag;
+                b[i] = (next() & LIMB_MASK) * mag;
+            }
+            a[8] = (next() & TOP_MASK) * mag;
+            b[8] = (next() & TOP_MASK) * mag;
+            crate::field_x86_64::mul_asm(&mut out, &a, &b);
+            assert_eq!(
+                out,
+                mul_limbs_portable(&a, &b),
+                "mul mismatch at iter {iter}"
+            );
+            crate::field_x86_64::sqr_asm(&mut out, &a);
+            assert_eq!(out, sqr_limbs_portable(&a), "sqr mismatch at iter {iter}");
+        }
     }
 }

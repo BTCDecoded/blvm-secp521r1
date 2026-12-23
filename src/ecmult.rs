@@ -8,7 +8,8 @@
 //!   (`w_G = 9` static affine table, `w_P = 6` affine odd-multiples table).
 //! - One-shot verify (`verify_s_g_minus_e_p_eq_r`): half-GCD shortening so
 //!   `v·s·G ± u·P − v·R` is checked in 261 doublings with split `G` / `2^261·G`
-//!   tables and no final inversion.
+//!   tables, `w_P = w_R = 6` (16 odd multiples, matching R7 `WINDOW_A`), and no
+//!   final inversion.
 //! - Prepared verifier (`PreparedComb`): precomputed signed-digit comb for `-P`
 //!   interleaved with `GEN_COMB_TABLE` in a single 7-doubling pass.
 //! - Batch verification (`ecmult_multi`): joint Straus wNAF for small point
@@ -20,7 +21,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 
-use crate::field::FieldElement;
+use crate::field::{FE_ONE, FieldElement};
 #[cfg(any(feature = "alloc", test))]
 use crate::group::generator;
 use crate::group::{Affine, JAC_INF, Jacobian, PROJ_INF, Projective, negate_affine};
@@ -154,12 +155,11 @@ pub(crate) fn mul_generator_var(k: &Scalar) -> Jacobian {
             }
             let top = (bits >> (COMB_TEETH - 1)) & 1;
             let low = (bits & ((COMB_POINTS as u8) - 1)) as usize;
-            let pt = if top == 1 {
-                GEN_COMB_TABLE[b][low]
+            if top == 1 {
+                acc.add_affine_signed(&GEN_COMB_TABLE[b][low], false);
             } else {
-                negate_affine(GEN_COMB_TABLE[b][low ^ (COMB_POINTS - 1)])
-            };
-            acc.add_affine_assign(pt);
+                acc.add_affine_signed(&GEN_COMB_TABLE[b][low ^ (COMB_POINTS - 1)], true);
+            }
         }
     }
     acc
@@ -170,90 +170,172 @@ pub(crate) fn mul_generator(k: &Scalar) -> Option<Affine> {
     mul_generator_var(k).to_affine()
 }
 
-/// Unnormalized odd-multiple table plus the product of its Z factors.
-struct OddMultiplesBuild<const N: usize> {
-    pts: [Affine; N],
-    zr: [FieldElement; N],
-    z_prod: FieldElement,
-}
-
-/// Build odd multiples `[1, 3, ..., 2N-1] * base` up to the shared inversion
-/// (Cohen–Miyaji–Ono `zr` chain).
+/// Build odd multiples `[1, 3, ..., 2*len-1] * base` up to the shared inversion
+/// using Co-Z `DBLU` (`2M + 4S`) + Meloni `ZADDU` (`6M + 2S` per step,
+/// `5M + 2S` on last step).
 ///
-/// Because P-521 has prime order `n >> 2N-1`, `base` is non-zero and no
-/// intermediate `h = dx - cx` can vanish for any valid curve point.
-fn build_odd_multiples_partial<const N: usize>(base: Affine) -> OddMultiplesBuild<N> {
-    debug_assert!(N >= 1);
-    let d2 = Jacobian::from_affine(base).double_var();
-    let z2 = d2.z;
-    let z2_2 = z2.sqr();
-    let z2_3 = z2_2.mul(z2);
+/// Writes unnormalized coordinates directly into `pts` and relative Z factors
+/// into `zr`, returning the cumulative Z product `Z_{len-1}`.
+///
+/// Because P-521 has prime order `n >> 2*len-1`, `base` is non-zero, `y != 0`,
+/// and no intermediate `h = dx - cx` can vanish for any valid curve point.
+fn build_odd_multiples_slice(
+    base: Affine,
+    pts: &mut [Affine],
+    zr: &mut [FieldElement],
+) -> FieldElement {
+    let n = pts.len();
+    debug_assert!(n >= 1 && zr.len() == n);
+    // DBLU on affine `base = (x, y)` (a = -3): produces 2*base = (dx, dy)
+    // and 1*base = (cx, cy) sharing Z_0 = 2*y (2M + 4S).
+    let xx = base.x.sqr_ref(); // mag 1
+    let yy = base.y.sqr_ref(); // mag 1
+    let yyyy = yy.sqr_ref(); // mag 1
+    // m = 3 * (x^2 - 1), mag <= 6
+    let m = xx.sub_ref_lazy(&FE_ONE, 1).mul_int_ref_lazy(3);
+    let s = base.x.mul_ref(&yy).shl_ref_lazy(2); // 4*x*y^2, mag 4
+    let s2 = s.shl_ref_lazy(1); // 8*x*y^2, mag 8
+    let mut dx = m.sqr_ref().sub_ref_lazy(&s2, 9);
+    dx.carry(); // mag 1
 
-    let mut cx = base.x.mul(z2_2);
-    let mut cy = base.y.mul(z2_3);
-    let mut dx = d2.x;
-    let mut dy = d2.y;
+    let yyyy8 = yyyy.shl_ref_lazy(3); // 8*y^4, mag 8
+    let mut dy = m.mul_ref(&s.sub_ref_lazy(&dx, 2)).sub_ref_lazy(&yyyy8, 9);
+    dy.carry(); // mag 1
 
-    let mut pts = [base; N];
-    let mut zr = [z2; N];
-    pts[0] = Affine { x: cx, y: cy };
+    let mut cx = s;
+    cx.carry(); // mag 1
+    let mut cy = yyyy8;
+    cy.carry(); // mag 1
 
-    let mut z_prod = z2;
-    for i in 1..N {
-        let h = dx.sub(cx);
-        let r = dy.sub(cy);
-        let hh = h.sqr();
-        let hhh = h.mul(hh);
-        let v = cx.mul(hh);
-        let nx = r.sqr().sub(hhh).sub(v.mul2());
-        let ny = r.mul(v.sub(nx)).sub(cy.mul(hhh));
+    // Z_0 = 2*y (mag 2, safe input for mul_ref).
+    let mut z_prod = base.y.shl_ref_lazy(1);
+    pts[0] = base;
+
+    for i in 1..n {
+        // Meloni ZADDU: (cx, cy) + (dx, dy) sharing Z_{i-1}.
+        let h = dx.sub_ref_lazy(&cx, 2); // mag <= 3
+        let r = dy.sub_ref_lazy(&cy, 2); // mag <= 3
+        let hh = h.sqr_ref(); // mag 1
+        let v1 = cx.mul_ref(&hh); // mag 1
+        let v2 = dx.mul_ref(&hh); // mag 1
+        let hhh = v2.sub_ref_lazy(&v1, 2); // (dx - cx)*h^2 = h^3, mag <= 3
+
+        let mut nx = r.sqr_ref().sub_two_ref_lazy(&v1, &v2, 3);
+        nx.carry(); // mag 1
+        let a1 = cy.mul_ref(&hhh); // mag 1
+        let mut ny = r.mul_ref(&v1.sub_ref_lazy(&nx, 2)).sub_ref_lazy(&a1, 2);
+        ny.carry(); // mag 1
 
         zr[i] = h;
-        z_prod = z_prod.mul(h);
+        z_prod = z_prod.mul_ref(&h);
         pts[i] = Affine { x: nx, y: ny };
 
-        dx = dx.mul(hh);
-        dy = dy.mul(hhh);
-        cx = nx;
-        cy = ny;
+        if i + 1 < n {
+            dx = v2;
+            dy = dy.mul_ref(&hhh);
+            cx = nx;
+            cy = ny;
+        }
     }
-    OddMultiplesBuild { pts, zr, z_prod }
+    z_prod
 }
 
-fn finish_odd_multiples<const N: usize>(
-    build: &mut OddMultiplesBuild<N>,
-    mut z_inv: FieldElement,
-    base: Affine,
-) {
-    // Walking backwards, `z_inv` equals `(zr[0] * ... * zr[i])^-1` at step `i`,
-    // bringing `pts[i]` directly to true affine coordinates.
-    for i in (1..N).rev() {
-        let zi2 = z_inv.sqr();
-        let zi3 = zi2.mul(z_inv);
-        build.pts[i] = Affine {
-            x: build.pts[i].x.mul(zi2),
-            y: build.pts[i].y.mul(zi3),
-        };
-        z_inv = z_inv.mul(build.zr[i]);
+fn finish_odd_multiples_slice(pts: &mut [Affine], zr: &[FieldElement], mut z_inv: FieldElement) {
+    let n = pts.len();
+    debug_assert_eq!(zr.len(), n);
+    // Walking backwards, `z_inv` equals `(Z_0 * zr[1] * ... * zr[i])^-1` at step `i`,
+    // bringing `pts[i]` directly to true affine coordinates. `pts[0]` is already `base`.
+    for i in (1..n).rev() {
+        let zi2 = z_inv.sqr_ref();
+        let zi3 = zi2.mul_ref(&z_inv);
+        pts[i].x = pts[i].x.mul_ref(&zi2);
+        pts[i].y = pts[i].y.mul_ref(&zi3);
+        if i > 1 {
+            z_inv = z_inv.mul_ref(&zr[i]);
+        }
     }
-    build.pts[0] = base;
+}
+
+#[inline]
+fn build_odd_multiples_into<const N: usize>(
+    base: Affine,
+    pts: &mut [Affine; N],
+    zr: &mut [FieldElement; N],
+) -> FieldElement {
+    build_odd_multiples_slice(base, pts, zr)
+}
+
+#[inline]
+fn finish_odd_multiples_into<const N: usize>(
+    pts: &mut [Affine; N],
+    zr: &[FieldElement; N],
+    z_inv: FieldElement,
+) {
+    finish_odd_multiples_slice(pts, zr, z_inv);
+}
+
+#[cfg(feature = "std")]
+const GEN_WNAF_W: usize = 12;
+#[cfg(not(feature = "std"))]
+const GEN_WNAF_W: usize = 9;
+
+/// Lazily initialized `w = 13` odd-multiple tables (`2 × 2048` affine points,
+/// ~590 KiB) for `G` and `2^261 · G` on `std` builds, built once in ~0.5 ms
+/// via Co-Z + a single shared inversion. Zero binary `.rodata` bloat; `no_std`
+/// uses the static `w = 9` tables directly.
+#[cfg(feature = "std")]
+struct SplitGenTables {
+    g: Box<[Affine]>,
+    g261: Box<[Affine]>,
+}
+
+#[cfg(feature = "std")]
+fn split_gen_tables() -> (&'static [Affine], &'static [Affine]) {
+    static TABLES: std::sync::OnceLock<SplitGenTables> = std::sync::OnceLock::new();
+    let t = TABLES.get_or_init(|| {
+        const N: usize = 1 << (GEN_WNAF_W - 2); // 2048
+        let g = GEN_WNAF_TABLE[0];
+        let g261 = GEN_WNAF_TABLE_261[0];
+        let mut pts_g = alloc::vec![g; N];
+        let mut pts_g261 = alloc::vec![g261; N];
+        let mut zr_g = alloc::vec![FE_ONE; N];
+        let mut zr_g261 = alloc::vec![FE_ONE; N];
+        let zg = build_odd_multiples_slice(g, &mut pts_g, &mut zr_g);
+        let zg261 = build_odd_multiples_slice(g261, &mut pts_g261, &mut zr_g261);
+        let inv = zg.mul_ref(&zg261).inverse_var();
+        finish_odd_multiples_slice(&mut pts_g, &zr_g, inv.mul_ref(&zg261));
+        finish_odd_multiples_slice(&mut pts_g261, &zr_g261, inv.mul_ref(&zg));
+        SplitGenTables {
+            g: pts_g.into_boxed_slice(),
+            g261: pts_g261.into_boxed_slice(),
+        }
+    });
+    (&t.g, &t.g261)
+}
+
+#[cfg(not(feature = "std"))]
+#[inline]
+fn split_gen_tables() -> (&'static [Affine], &'static [Affine]) {
+    (&GEN_WNAF_TABLE, &GEN_WNAF_TABLE_261)
 }
 
 /// Build true affine odd multiples `[1, 3, ..., 31] * base` using a single
 /// field inversion.
 fn build_affine_odd_multiples_16(base: Affine) -> [Affine; 16] {
-    let mut build = build_odd_multiples_partial::<16>(base);
-    let z_inv = build.z_prod.inverse_var();
-    finish_odd_multiples(&mut build, z_inv, base);
-    build.pts
+    let mut pts = [base; 16];
+    let mut zr = [FE_ONE; 16];
+    let z_prod = build_odd_multiples_into::<16>(base, &mut pts, &mut zr);
+    let z_inv = z_prod.inverse_var();
+    finish_odd_multiples_into(&mut pts, &zr, z_inv);
+    pts
 }
 
 #[inline]
 fn add_wnaf_digit(acc: &mut Jacobian, digit: i16, table: &[Affine]) {
     if digit > 0 {
-        acc.add_affine_assign(table[((digit - 1) >> 1) as usize]);
+        acc.add_affine_signed(&table[((digit - 1) >> 1) as usize], false);
     } else if digit < 0 {
-        acc.add_affine_assign(negate_affine(table[((-digit - 1) >> 1) as usize]));
+        acc.add_affine_signed(&table[((-digit - 1) >> 1) as usize], true);
     }
 }
 
@@ -261,8 +343,9 @@ fn add_wnaf_digit(acc: &mut Jacobian, digit: i16, table: &[Affine]) {
 /// `w_P = 6` true affine odd-multiples table via 1 batched inversion). Public data only.
 pub(crate) fn mul_s_g_minus_e_p(s: &Scalar, e: &Scalar, p: Affine) -> Option<Affine> {
     let p_table = build_affine_odd_multiples_16(negate_affine(p));
+    let (g_table, _) = split_gen_tables();
 
-    let naf_s = s.wnaf(9);
+    let naf_s = s.wnaf(GEN_WNAF_W);
     let naf_e = e.wnaf(6);
 
     let mut top = 521usize;
@@ -273,23 +356,8 @@ pub(crate) fn mul_s_g_minus_e_p(s: &Scalar, e: &Scalar, p: Affine) -> Option<Aff
     let mut acc = JAC_INF;
     for i in (0..=top).rev() {
         acc.double_assign();
-        let ds = naf_s[i];
-        if ds > 0 {
-            let idx = ((ds - 1) >> 1) as usize;
-            acc.add_affine_assign(GEN_WNAF_TABLE[idx]);
-        } else if ds < 0 {
-            let idx = ((-ds - 1) >> 1) as usize;
-            acc.add_affine_assign(negate_affine(GEN_WNAF_TABLE[idx]));
-        }
-
-        let de = naf_e[i];
-        if de > 0 {
-            let idx = ((de - 1) >> 1) as usize;
-            acc.add_affine_assign(p_table[idx]);
-        } else if de < 0 {
-            let idx = ((-de - 1) >> 1) as usize;
-            acc.add_affine_assign(negate_affine(p_table[idx]));
-        }
+        add_wnaf_digit(&mut acc, naf_s[i], g_table);
+        add_wnaf_digit(&mut acc, naf_e[i], &p_table);
     }
     acc.to_affine()
 }
@@ -325,55 +393,66 @@ fn antipa_is_infinity(
     v: &Scalar,
     r: Affine,
 ) -> bool {
+    #[cfg(all(feature = "std", target_arch = "x86_64", has_stable_avx512))]
+    if let Some(res) = crate::ecmult_ifma::try_antipa_is_infinity_ifma(w, u, u_neg, &p, v, &r) {
+        return res;
+    }
     let p_eff = if u_neg { p } else { negate_affine(p) };
     let r_eff = negate_affine(r);
     let have_p = !u.is_zero();
     let have_r = !v.is_zero();
 
-    let mut p_table = [p_eff; 8];
-    let mut r_table = [r_eff; 8];
+    let mut p_table = [p_eff; 16];
+    let mut r_table = [r_eff; 16];
+    let mut p_zr = [FE_ONE; 16];
+    let mut r_zr = [FE_ONE; 16];
     if have_p && have_r {
-        let mut p_build = build_odd_multiples_partial::<8>(p_eff);
-        let mut r_build = build_odd_multiples_partial::<8>(r_eff);
-        let prod = p_build.z_prod.mul(r_build.z_prod);
-        let inv = prod.inverse_var();
-        finish_odd_multiples(&mut p_build, inv.mul(r_build.z_prod), p_eff);
-        finish_odd_multiples(&mut r_build, inv.mul(p_build.z_prod), r_eff);
-        p_table = p_build.pts;
-        r_table = r_build.pts;
+        let p_z = build_odd_multiples_into::<16>(p_eff, &mut p_table, &mut p_zr);
+        let r_z = build_odd_multiples_into::<16>(r_eff, &mut r_table, &mut r_zr);
+        let inv = p_z.mul_ref(&r_z).inverse_var();
+        finish_odd_multiples_into(&mut p_table, &p_zr, inv.mul_ref(&r_z));
+        finish_odd_multiples_into(&mut r_table, &r_zr, inv.mul_ref(&p_z));
     } else if have_p {
-        let mut p_build = build_odd_multiples_partial::<8>(p_eff);
-        let z_inv = p_build.z_prod.inverse_var();
-        finish_odd_multiples(&mut p_build, z_inv, p_eff);
-        p_table = p_build.pts;
+        let p_z = build_odd_multiples_into::<16>(p_eff, &mut p_table, &mut p_zr);
+        finish_odd_multiples_into(&mut p_table, &p_zr, p_z.inverse_var());
     } else if have_r {
-        let mut r_build = build_odd_multiples_partial::<8>(r_eff);
-        let z_inv = r_build.z_prod.inverse_var();
-        finish_odd_multiples(&mut r_build, z_inv, r_eff);
-        r_table = r_build.pts;
+        let r_z = build_odd_multiples_into::<16>(r_eff, &mut r_table, &mut r_zr);
+        finish_odd_multiples_into(&mut r_table, &r_zr, r_z.inverse_var());
     }
 
-    let naf_u = u.wnaf(5);
-    let naf_v = v.wnaf(5);
+    let (g_table, g261_table) = split_gen_tables();
+    let mut naf_u = [0i16; 266];
+    let mut naf_v = [0i16; 266];
+    let mut naf_w0 = [0i16; 266];
+    let mut naf_w1 = [0i16; 266];
+    let bits_u = if have_p {
+        u.wnaf_into(&mut naf_u, 6)
+    } else {
+        0
+    };
+    let bits_v = if have_r {
+        v.wnaf_into(&mut naf_v, 6)
+    } else {
+        0
+    };
     let (w0, w1) = w.split_261();
-    let naf_w0 = w0.wnaf(9);
-    let naf_w1 = w1.wnaf(9);
+    let bits_w0 = w0.wnaf_into(&mut naf_w0, GEN_WNAF_W);
+    let bits_w1 = w1.wnaf_into(&mut naf_w1, GEN_WNAF_W);
 
-    // wNAF of a `< 2^261` scalar can carry a digit into bit 261.
-    let mut top = 270usize;
-    while top > 0 && naf_u[top] == 0 && naf_v[top] == 0 && naf_w0[top] == 0 && naf_w1[top] == 0 {
-        top -= 1;
-    }
-
+    let bits = bits_u.max(bits_v).max(bits_w0).max(bits_w1);
     let mut acc = JAC_INF;
-    for i in (0..=top).rev() {
+    for i in (0..bits).rev() {
         acc.double_assign();
-        add_wnaf_digit(&mut acc, naf_w0[i], &GEN_WNAF_TABLE);
-        add_wnaf_digit(&mut acc, naf_w1[i], &GEN_WNAF_TABLE_261);
-        if have_p {
+        if i < bits_w0 {
+            add_wnaf_digit(&mut acc, naf_w0[i], g_table);
+        }
+        if i < bits_w1 {
+            add_wnaf_digit(&mut acc, naf_w1[i], g261_table);
+        }
+        if i < bits_u {
             add_wnaf_digit(&mut acc, naf_u[i], &p_table);
         }
-        if have_r {
+        if i < bits_v {
             add_wnaf_digit(&mut acc, naf_v[i], &r_table);
         }
     }
@@ -443,6 +522,10 @@ impl PreparedComb {
 
     /// Variable-time `s·G + e·Q` (where `Q = -P`), sharing 7 doublings.
     pub(crate) fn mul_s_g_plus_e_q(&self, s: &Scalar, e: &Scalar) -> Option<Affine> {
+        #[cfg(all(feature = "std", target_arch = "x86_64", has_stable_avx512))]
+        if let Some(res) = crate::ecmult_ifma::try_prepared_comb_mul_ifma(s, e, &self.table) {
+            return res;
+        }
         let ds = s.half().add(COMB_SCALAR_OFFSET);
         let de = e.half().add(COMB_SCALAR_OFFSET);
         let mut acc = JAC_INF;
@@ -462,21 +545,19 @@ impl PreparedComb {
 
                 let top_s = (bits_s >> (COMB_TEETH - 1)) & 1;
                 let low_s = (bits_s & ((COMB_POINTS as u8) - 1)) as usize;
-                let pt_g = if top_s == 1 {
-                    GEN_COMB_TABLE[b][low_s]
+                if top_s == 1 {
+                    acc.add_affine_signed(&GEN_COMB_TABLE[b][low_s], false);
                 } else {
-                    negate_affine(GEN_COMB_TABLE[b][low_s ^ (COMB_POINTS - 1)])
-                };
-                acc.add_affine_assign(pt_g);
+                    acc.add_affine_signed(&GEN_COMB_TABLE[b][low_s ^ (COMB_POINTS - 1)], true);
+                }
 
                 let top_e = (bits_e >> (COMB_TEETH - 1)) & 1;
                 let low_e = (bits_e & ((COMB_POINTS as u8) - 1)) as usize;
-                let pt_q = if top_e == 1 {
-                    self.table[b][low_e]
+                if top_e == 1 {
+                    acc.add_affine_signed(&self.table[b][low_e], false);
                 } else {
-                    negate_affine(self.table[b][low_e ^ (COMB_POINTS - 1)])
-                };
-                acc.add_affine_assign(pt_q);
+                    acc.add_affine_signed(&self.table[b][low_e ^ (COMB_POINTS - 1)], true);
+                }
             }
         }
         acc.to_affine()
@@ -500,7 +581,8 @@ const STRAUSS_MAX_POINTS: usize = 48;
 #[cfg(feature = "alloc")]
 fn ecmult_strauss(g_scalar: &Scalar, scalars: &[Scalar], points: &[Affine]) -> Jacobian {
     let n = scalars.len();
-    let naf_g = g_scalar.wnaf(9);
+    let (g_table, _) = split_gen_tables();
+    let naf_g = g_scalar.wnaf(GEN_WNAF_W);
     let mut nafs = Vec::with_capacity(n);
     let mut tables = Vec::with_capacity(n);
     for (sc, pt) in scalars.iter().zip(points.iter()) {
@@ -516,23 +598,9 @@ fn ecmult_strauss(g_scalar: &Scalar, scalars: &[Scalar], points: &[Affine]) -> J
     let mut acc = JAC_INF;
     for i in (0..=top).rev() {
         acc.double_assign();
-        let ds = naf_g[i];
-        if ds > 0 {
-            let idx = ((ds - 1) >> 1) as usize;
-            acc.add_affine_assign(GEN_WNAF_TABLE[idx]);
-        } else if ds < 0 {
-            let idx = ((-ds - 1) >> 1) as usize;
-            acc.add_affine_assign(negate_affine(GEN_WNAF_TABLE[idx]));
-        }
+        add_wnaf_digit(&mut acc, naf_g[i], g_table);
         for (naf, table) in nafs.iter().zip(tables.iter()) {
-            let d = naf[i];
-            if d > 0 {
-                let idx = ((d - 1) >> 1) as usize;
-                acc.add_affine_assign(table[idx]);
-            } else if d < 0 {
-                let idx = ((-d - 1) >> 1) as usize;
-                acc.add_affine_assign(negate_affine(table[idx]));
-            }
+            add_wnaf_digit(&mut acc, naf[i], table);
         }
     }
     acc
@@ -546,6 +614,10 @@ fn ecmult_strauss(g_scalar: &Scalar, scalars: &[Scalar], points: &[Affine]) -> J
 #[cfg(feature = "alloc")]
 pub(crate) fn ecmult_multi(g_scalar: &Scalar, scalars: &[Scalar], points: &[Affine]) -> Jacobian {
     debug_assert_eq!(scalars.len(), points.len());
+    #[cfg(all(feature = "std", target_arch = "x86_64", has_stable_avx512))]
+    if let Some(res) = crate::ecmult_ifma::try_ecmult_multi_ifma(g_scalar, scalars, points) {
+        return res;
+    }
     let n = scalars.len();
     if n > 0 && n <= STRAUSS_MAX_POINTS {
         return ecmult_strauss(g_scalar, scalars, points);
@@ -609,10 +681,10 @@ pub(crate) fn ecmult_multi(g_scalar: &Scalar, scalars: &[Scalar], points: &[Affi
             let d = digits[idx * num_windows + w];
             if d > 0 {
                 let bi = (d - 1) as usize;
-                buckets[bi].add_affine_assign(points[idx]);
+                buckets[bi].add_affine_signed(&points[idx], false);
             } else if d < 0 {
                 let bi = (-d - 1) as usize;
-                buckets[bi].add_affine_assign(negate_affine(points[idx]));
+                buckets[bi].add_affine_signed(&points[idx], true);
             }
         }
 

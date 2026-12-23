@@ -11,10 +11,11 @@ use zeroize::Zeroizing;
 #[cfg(feature = "alloc")]
 use crate::ecmult::{PreparedComb, ecmult_multi};
 use crate::ecmult::{mul_generator_const, verify_s_g_minus_e_p_eq_r};
+#[cfg(feature = "alloc")]
 use crate::field::FieldElement;
-use crate::group::lift_x_even;
 #[cfg(feature = "alloc")]
 use crate::group::negate_affine;
+use crate::group::{lift_x_even, lift_x_even_pair};
 use crate::hash::delving_challenge;
 #[cfg(feature = "alloc")]
 use crate::hash::{batch_weight_reader, next_batch_weight};
@@ -49,16 +50,10 @@ pub fn verify(message: &[u8], sig: &[u8], pubkey: &[u8]) -> bool {
         Ok(b) => b,
         Err(_) => return false,
     };
-    if FieldElement::from_bytes(r_bytes).is_none() {
-        return false;
-    }
     if !bytes_lt_n(&s_bytes) {
         return false;
     }
-    let Some(p_pt) = lift_x_even(pubkey) else {
-        return false;
-    };
-    let Some(r_pt) = lift_x_even(r_bytes) else {
+    let Some((p_pt, r_pt)) = lift_x_even_pair(pubkey, r_bytes) else {
         return false;
     };
     let e = delving_challenge(r_bytes, pubkey, message);
@@ -164,22 +159,21 @@ pub fn verify_batch_with_seed(
             return false;
         }
         let s = Scalar::from_bytes_unchecked(&s_bytes);
-        let Some(r_pt) = lift_x_even(r_bytes) else {
-            return false;
-        };
-
         let pk_arr: [u8; PUBKEY_SIZE] = pk_slice.try_into().expect("66-byte pk");
-        let pk_idx = if let Some(&idx) = pk_map.get(&pk_arr) {
-            idx
+        let (pk_idx, r_pt) = if let Some(&idx) = pk_map.get(&pk_arr) {
+            let Some(r_pt) = lift_x_even(r_bytes) else {
+                return false;
+            };
+            (idx, r_pt)
         } else {
-            let Some(p_pt) = lift_x_even(pk_slice) else {
+            let Some((p_pt, r_pt)) = lift_x_even_pair(pk_slice, r_bytes) else {
                 return false;
             };
             let idx = points.len();
             points.push(p_pt);
             scalars.push(Scalar::ZERO);
             pk_map.insert(pk_arr, idx);
-            idx
+            (idx, r_pt)
         };
 
         let e_bytes = delving_challenge(r_bytes, pk_slice, messages[i]);

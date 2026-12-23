@@ -229,6 +229,7 @@ impl Jacobian {
     }
 
     /// Variable-time Jacobian doubling (`dbl-2001-b` for `a = -3`, 3M + 5S).
+    #[cfg(any(feature = "alloc", test))]
     #[inline]
     pub(crate) fn double_var(mut self) -> Self {
         self.double_assign();
@@ -241,83 +242,105 @@ impl Jacobian {
             *self = JAC_INF;
             return;
         }
-        let mut delta = self.z;
-        delta.sqr_assign();
-        let mut gamma = self.y;
-        gamma.sqr_assign();
-        let mut beta = self.x;
-        beta.mul_assign(&gamma);
-        let mut alpha = self.x.sub(delta);
-        alpha.mul_assign(&self.x.add_lazy(delta));
-        alpha = alpha.mul3();
-        let mut x = alpha;
-        x.sqr_assign();
-        x = x.sub(beta.mul8());
-        let mut z = self.y.add_lazy(self.z);
-        z.sqr_assign();
-        z = z.sub(gamma).sub(delta);
-        let mut y = beta.mul4().sub(x);
-        y.mul_assign(&alpha);
-        let mut gamma2 = gamma;
-        gamma2.sqr_assign();
-        y = y.sub(gamma2.mul8());
-        self.x = x;
-        self.y = y;
-        self.z = z;
+        // Invariant: self.x, self.y, self.z have mag = 1 (from mul/sqr/carry).
+        let delta = self.z.sqr_ref(); // mag 1
+        let gamma = self.y.sqr_ref(); // mag 1
+        let beta = self.x.mul_ref(&gamma); // mag 1
+
+        // alpha = 3 * (x - delta) * (x + delta)
+        let t1 = self.x.sub_ref_lazy(&delta, 2); // mag <= 3
+        let t2 = self.x.add_ref_lazy(&delta); // mag <= 2
+        let alpha = t1.mul_ref(&t2).mul_int_ref_lazy(3); // mag <= 3
+
+        // self.z = (self.y + self.z)^2 - gamma - delta
+        let yz = self.y.add_ref_lazy(&self.z); // mag 2
+        let yz2 = yz.sqr_ref(); // mag 1
+        FieldElement::sub_two_shl_carry_into(&mut self.z, &yz2, &gamma, &delta, 0, 3);
+
+        // self.x = alpha^2 - 8*beta
+        let alpha2 = alpha.sqr_ref(); // mag 1
+        FieldElement::sub_shl_carry_into(&mut self.x, &alpha2, &beta, 3, 9);
+
+        // self.y = alpha * (4*beta - self.x) - 8*gamma^2
+        let t3 = beta.shl_ref_lazy(2).sub_ref_lazy(&self.x, 2); // mag <= 6
+        let prod = t3.mul_ref(&alpha); // mag 1
+        let gamma2 = gamma.sqr_ref(); // mag 1
+        FieldElement::sub_shl_carry_into(&mut self.y, &prod, &gamma2, 3, 9);
+
         self.infinity = false;
     }
 
     /// Variable-time mixed Jacobian + Affine addition (`madd-2007-bl`, 7M + 4S).
     #[inline]
     pub(crate) fn add_affine_var(mut self, b: Affine) -> Self {
-        self.add_affine_assign(b);
+        self.add_affine_assign(&b);
         self
     }
 
     #[inline]
-    pub(crate) fn add_affine_assign(&mut self, b: Affine) {
+    pub(crate) fn add_affine_assign(&mut self, b: &Affine) {
+        self.add_affine_signed(b, false);
+    }
+
+    /// Mixed addition of `+b` (if `!neg`) or `-b` (if `neg`) without copying `b`
+    /// or carrying `-b.y`.
+    #[inline]
+    pub(crate) fn add_affine_signed(&mut self, b: &Affine, neg: bool) {
         if self.infinity {
-            *self = Self::from_affine(b);
+            self.x = b.x;
+            if neg {
+                self.y = b.y.negate_ref_lazy(2);
+                self.y.carry();
+            } else {
+                self.y = b.y;
+            }
+            self.z = FE_ONE;
+            self.infinity = false;
             return;
         }
-        let mut z1z1 = self.z;
-        z1z1.sqr_assign();
-        let mut u2 = b.x;
-        u2.mul_assign(&z1z1);
-        let mut s2 = self.z;
-        s2.mul_assign(&z1z1);
-        s2.mul_assign(&b.y);
-        let h = u2.sub(self.x);
-        let r = s2.sub(self.y).mul2();
-        if h.is_zero_var() {
-            if r.is_zero_var() {
+        // Invariant: self.x, self.y, self.z, b.x, b.y have mag = 1.
+        let z1z1 = self.z.sqr_ref(); // mag 1
+        let u2 = b.x.mul_ref(&z1z1); // mag 1
+        let z1z1z1 = self.z.mul_ref(&z1z1); // mag 1
+        let s2 = if neg {
+            let neg_by = b.y.negate_ref_lazy(2); // mag <= 2
+            z1z1z1.mul_ref(&neg_by) // mag 1
+        } else {
+            z1z1z1.mul_ref(&b.y) // mag 1
+        };
+
+        let mut h = u2.sub_ref_lazy(&self.x, 2); // mag <= 3
+        let r = s2.sub_ref_lazy(&self.y, 2).shl_ref_lazy(1); // mag <= 6
+        if h.is_zero_var_ref() {
+            if r.is_zero_var_ref() {
                 self.double_assign();
                 return;
             }
             *self = JAC_INF;
             return;
         }
-        let mut hh = h;
-        hh.sqr_assign();
-        let i = hh.mul4();
-        let mut j = h;
-        j.mul_assign(&i);
-        let mut v = self.x;
-        v.mul_assign(&i);
-        let mut x = r;
-        x.sqr_assign();
-        x = x.sub(j).sub(v.mul2());
-        let mut y = v.sub(x);
-        y.mul_assign(&r);
-        let mut yj = j;
-        yj.mul_assign(&self.y);
-        y = y.sub(yj.mul2());
-        let mut z = self.z.add_lazy(h);
-        z.sqr_assign();
-        z = z.sub(z1z1).sub(hh);
-        self.x = x;
-        self.y = y;
-        self.z = z;
+        h.carry(); // mag 1
+
+        let hh = h.sqr_ref(); // mag 1
+        let i = hh.shl_ref_lazy(2); // mag 4
+        let j = h.mul_ref(&i); // mag 1
+        let v = self.x.mul_ref(&i); // mag 1
+
+        // self.x = r^2 - j - 2*v
+        let rr = r.sqr_ref(); // mag 1
+        FieldElement::sub_two_shl_carry_into(&mut self.x, &rr, &j, &v, 1, 4);
+
+        // self.z = (self.z + h)^2 - z1z1 - hh
+        let zh = self.z.add_ref_lazy(&h); // mag 2
+        let zh2 = zh.sqr_ref(); // mag 1
+        FieldElement::sub_two_shl_carry_into(&mut self.z, &zh2, &z1z1, &hh, 0, 3);
+
+        // self.y = r * (v - self.x) - 2*self.y*j
+        let v_minus_x = v.sub_ref_lazy(&self.x, 2); // mag <= 3
+        let prod = v_minus_x.mul_ref(&r); // mag 1
+        let yj = j.mul_ref(&self.y); // mag 1
+        FieldElement::sub_shl_carry_into(&mut self.y, &prod, &yj, 1, 3);
+
         self.infinity = false;
     }
 
@@ -350,7 +373,13 @@ impl Jacobian {
         let v = u1.mul(i);
         let x = r.sqr().sub(j).sub(v.mul2());
         let y = r.mul(v.sub(x)).sub(s1.mul(j).mul2());
-        let z = self.z.add_lazy(other.z).sqr().sub(z1z1).sub(z2z2).mul(h);
+        let z = self
+            .z
+            .add_ref_lazy(&other.z)
+            .sqr()
+            .sub(z1z1)
+            .sub(z2z2)
+            .mul(h);
         Jacobian {
             x,
             y,
@@ -423,6 +452,12 @@ pub(crate) fn lift_x_even(x_bytes: &[u8]) -> Option<Affine> {
     lift_x_with_parity(x, false)
 }
 
+pub(crate) fn lift_x_even_pair(x1_bytes: &[u8], x2_bytes: &[u8]) -> Option<(Affine, Affine)> {
+    let x1 = FieldElement::from_bytes(x1_bytes)?;
+    let x2 = FieldElement::from_bytes(x2_bytes)?;
+    lift_x_with_parity_pair(x1, false, x2, false)
+}
+
 pub(crate) fn lift_x_with_parity(x: FieldElement, odd: bool) -> Option<Affine> {
     let rhs = x.sqr().sub(FE_THREE).mul(x).add(curve_b());
     let mut y = rhs.sqrt()?;
@@ -433,6 +468,31 @@ pub(crate) fn lift_x_with_parity(x: FieldElement, odd: bool) -> Option<Affine> {
         return None;
     }
     Some(Affine { x, y })
+}
+
+pub(crate) fn lift_x_with_parity_pair(
+    x1: FieldElement,
+    odd1: bool,
+    x2: FieldElement,
+    odd2: bool,
+) -> Option<(Affine, Affine)> {
+    let b = curve_b();
+    let rhs1 = x1.sqr().sub(FE_THREE).mul(x1).add(b);
+    let rhs2 = x2.sqr().sub(FE_THREE).mul(x2).add(b);
+    let (mut y1, mut y2) = FieldElement::sqrt_pair(rhs1, rhs2)?;
+    if y1.is_odd() != odd1 {
+        y1 = y1.negate();
+    }
+    if y1.is_odd() != odd1 {
+        return None;
+    }
+    if y2.is_odd() != odd2 {
+        y2 = y2.negate();
+    }
+    if y2.is_odd() != odd2 {
+        return None;
+    }
+    Some((Affine { x: x1, y: y1 }, Affine { x: x2, y: y2 }))
 }
 
 #[inline]
