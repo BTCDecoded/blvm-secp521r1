@@ -33,21 +33,21 @@ fuzz_target!(|data: &[u8]| {
     let pks: Vec<&[u8]> = pks_owned.iter().map(|p| p.as_slice()).collect();
 
     let check = |force_portable: bool| {
-        testing::set_force_portable(force_portable);
-        if scheme == 0 {
-            let batch = schnorr::verify_batch(&msgs, &sigs, &pks);
-            let all = (0..n).all(|i| schnorr::verify(msgs[i], sigs[i], pks[i]));
-            (batch, all)
-        } else {
-            let batch = delving::verify_batch(&msgs, &sigs, &pks);
-            let all = (0..n).all(|i| delving::verify(msgs[i], sigs[i], pks[i]));
-            (batch, all)
-        }
+        testing::with_path(force_portable, || {
+            if scheme == 0 {
+                let batch = schnorr::verify_batch(&msgs, &sigs, &pks);
+                let all = (0..n).all(|i| schnorr::verify(msgs[i], sigs[i], pks[i]));
+                (batch, all)
+            } else {
+                let batch = delving::verify_batch(&msgs, &sigs, &pks);
+                let all = (0..n).all(|i| delving::verify(msgs[i], sigs[i], pks[i]));
+                (batch, all)
+            }
+        })
     };
 
     let (ifma_batch, ifma_all) = check(false);
     let (port_batch, port_all) = check(true);
-    testing::set_force_portable(false);
     assert_eq!(ifma_batch, ifma_all, "batch vs single IFMA");
     assert_eq!(port_batch, port_all, "batch vs single portable");
     assert_eq!(ifma_batch, port_batch, "batch IFMA vs portable");

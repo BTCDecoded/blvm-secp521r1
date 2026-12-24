@@ -121,20 +121,14 @@ fn r1_verify(msg: &[u8], sig: &[u8], pk: &[u8]) -> Option<bool> {
 }
 
 fn hashstone_paths(msg: &[u8], sig: &[u8], pk: &[u8]) -> (bool, bool) {
-    testing::set_force_portable(false);
-    let ifma = schnorr::verify(msg, sig, pk);
-    testing::set_force_portable(true);
-    let portable = schnorr::verify(msg, sig, pk);
-    testing::set_force_portable(false);
+    let ifma = testing::with_path(false, || schnorr::verify(msg, sig, pk));
+    let portable = testing::with_path(true, || schnorr::verify(msg, sig, pk));
     (ifma, portable)
 }
 
 fn delving_paths(msg: &[u8], sig: &[u8], pk: &[u8]) -> (bool, bool) {
-    testing::set_force_portable(false);
-    let ifma = delving::verify(msg, sig, pk);
-    testing::set_force_portable(true);
-    let portable = delving::verify(msg, sig, pk);
-    testing::set_force_portable(false);
+    let ifma = testing::with_path(false, || delving::verify(msg, sig, pk));
+    let portable = testing::with_path(true, || delving::verify(msg, sig, pk));
     (ifma, portable)
 }
 
@@ -155,21 +149,24 @@ fn check_delving(tag: &str, msg: &[u8], sig: &[u8], pk: &[u8]) {
 }
 
 fn check_hashstone_batch(tag: &str, msgs: &[&[u8]], sigs: &[&[u8]], pks: &[&[u8]]) {
-    testing::set_force_portable(false);
-    let ifma_batch = schnorr::verify_batch(msgs, sigs, pks);
-    let ifma_all = msgs
-        .iter()
-        .zip(sigs)
-        .zip(pks)
-        .all(|((m, s), p)| schnorr::verify(m, s, p));
-    testing::set_force_portable(true);
-    let port_batch = schnorr::verify_batch(msgs, sigs, pks);
-    let port_all = msgs
-        .iter()
-        .zip(sigs)
-        .zip(pks)
-        .all(|((m, s), p)| schnorr::verify(m, s, p));
-    testing::set_force_portable(false);
+    let (ifma_batch, ifma_all) = testing::with_path(false, || {
+        let batch = schnorr::verify_batch(msgs, sigs, pks);
+        let all = msgs
+            .iter()
+            .zip(sigs)
+            .zip(pks)
+            .all(|((m, s), p)| schnorr::verify(m, s, p));
+        (batch, all)
+    });
+    let (port_batch, port_all) = testing::with_path(true, || {
+        let batch = schnorr::verify_batch(msgs, sigs, pks);
+        let all = msgs
+            .iter()
+            .zip(sigs)
+            .zip(pks)
+            .all(|((m, s), p)| schnorr::verify(m, s, p));
+        (batch, all)
+    });
     assert_eq!(ifma_batch, ifma_all, "Hashstone IFMA batch vs single {tag}");
     assert_eq!(
         port_batch, port_all,
@@ -182,21 +179,24 @@ fn check_hashstone_batch(tag: &str, msgs: &[&[u8]], sigs: &[&[u8]], pks: &[&[u8]
 }
 
 fn check_delving_batch(tag: &str, msgs: &[&[u8]], sigs: &[&[u8]], pks: &[&[u8]]) {
-    testing::set_force_portable(false);
-    let ifma_batch = delving::verify_batch(msgs, sigs, pks);
-    let ifma_all = msgs
-        .iter()
-        .zip(sigs)
-        .zip(pks)
-        .all(|((m, s), p)| delving::verify(m, s, p));
-    testing::set_force_portable(true);
-    let port_batch = delving::verify_batch(msgs, sigs, pks);
-    let port_all = msgs
-        .iter()
-        .zip(sigs)
-        .zip(pks)
-        .all(|((m, s), p)| delving::verify(m, s, p));
-    testing::set_force_portable(false);
+    let (ifma_batch, ifma_all) = testing::with_path(false, || {
+        let batch = delving::verify_batch(msgs, sigs, pks);
+        let all = msgs
+            .iter()
+            .zip(sigs)
+            .zip(pks)
+            .all(|((m, s), p)| delving::verify(m, s, p));
+        (batch, all)
+    });
+    let (port_batch, port_all) = testing::with_path(true, || {
+        let batch = delving::verify_batch(msgs, sigs, pks);
+        let all = msgs
+            .iter()
+            .zip(sigs)
+            .zip(pks)
+            .all(|((m, s), p)| delving::verify(m, s, p));
+        (batch, all)
+    });
     assert_eq!(ifma_batch, ifma_all, "Delving IFMA batch vs single {tag}");
     assert_eq!(
         port_batch, port_all,
@@ -273,19 +273,20 @@ fn flip_parity(enc: &mut [u8; 66]) {
 #[test]
 fn path_switch_is_visible() {
     require_refs();
-    testing::set_force_portable(true);
-    assert!(!testing::ifma_path_active());
-    testing::set_force_portable(false);
+    testing::with_path(true, || {
+        assert!(!testing::ifma_path_active());
+    });
     if std::env::var("BLVM_P521_REQUIRE_IFMA").ok().as_deref() == Some("1") {
         assert!(
             testing::cpu_has_avx512_ifma(),
             "REQUIRE_IFMA but CPU lacks avx512ifma"
         );
-        testing::set_force_portable(false);
-        assert!(
-            testing::ifma_path_active(),
-            "REQUIRE_IFMA but IFMA path is inactive (need rustc >= 1.89)"
-        );
+        testing::with_path(false, || {
+            assert!(
+                testing::ifma_path_active(),
+                "REQUIRE_IFMA but IFMA path is inactive (need rustc >= 1.89)"
+            );
+        });
     }
 }
 
@@ -404,17 +405,11 @@ fn edge_cases_match_across_paths() {
     let mut two = [0u8; 66];
     two[65] = 2;
     let r_2g = mul_generator_packed(&two).unwrap();
-    testing::set_force_portable(false);
-    let ifma_e0 = verify_equation(&two, &[0u8; 66], &g, &r_2g);
-    testing::set_force_portable(true);
-    let port_e0 = verify_equation(&two, &[0u8; 66], &g, &r_2g);
-    testing::set_force_portable(false);
+    let ifma_e0 = testing::with_path(false, || verify_equation(&two, &[0u8; 66], &g, &r_2g));
+    let port_e0 = testing::with_path(true, || verify_equation(&two, &[0u8; 66], &g, &r_2g));
     assert!(ifma_e0 && port_e0, "e=0 2G == 2G");
-    testing::set_force_portable(false);
-    let ifma_e0_bad = verify_equation(&one, &[0u8; 66], &g, &r_2g);
-    testing::set_force_portable(true);
-    let port_e0_bad = verify_equation(&one, &[0u8; 66], &g, &r_2g);
-    testing::set_force_portable(false);
+    let ifma_e0_bad = testing::with_path(false, || verify_equation(&one, &[0u8; 66], &g, &r_2g));
+    let port_e0_bad = testing::with_path(true, || verify_equation(&one, &[0u8; 66], &g, &r_2g));
     assert!(!ifma_e0_bad && !port_e0_bad, "e=0 1G != 2G");
 
     let (dpk, dsig) = delving_sign(msg, &sk, &[1u8; 32]).unwrap();

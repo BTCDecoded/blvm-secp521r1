@@ -29,11 +29,8 @@ fuzz_target!(|data: &[u8]| {
     let Some((msg, sig, pk)) = split(data) else {
         return;
     };
-    testing::set_force_portable(false);
-    let ifma = schnorr::verify(msg, sig, pk);
-    testing::set_force_portable(true);
-    let portable = schnorr::verify(msg, sig, pk);
-    testing::set_force_portable(false);
+    let ifma = testing::with_path(false, || schnorr::verify(msg, sig, pk));
+    let portable = testing::with_path(true, || schnorr::verify(msg, sig, pk));
     assert_eq!(ifma, portable, "Hashstone IFMA vs portable");
     #[cfg(p521_have_r7)]
     {

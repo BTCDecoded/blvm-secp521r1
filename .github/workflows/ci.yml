@@ -122,7 +122,7 @@ jobs:
           BLVM_P521_REQUIRE_IFMA: "1"
           BLVM_P521_DIFF_LINK: "1"
           BLVM_P521_DIFF_CASES: "2000"
-        run: cargo test --release --features p521-path-test --test path_differential -- --nocapture
+        run: cargo test --release --features p521-path-test --test path_differential -- --nocapture --test-threads=1
 
   test-portable-forced:
     name: Test portable path

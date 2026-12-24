@@ -4,6 +4,7 @@
 //! `p521-path-test`. Production release builds omit it.
 
 use sha2::{Digest, Sha512};
+use std::sync::Mutex;
 
 use crate::ecmult::{mul_generator_const, verify_s_g_minus_e_p_eq_r};
 use crate::encoding::encode_packed66;
@@ -36,6 +37,10 @@ pub fn ifma_path_active() -> bool {
     }
 }
 
+/// Serializes path switches. `cargo test` runs integration tests in parallel,
+/// and the IFMA/portable override is process-global.
+static PATH_LOCK: Mutex<()> = Mutex::new(());
+
 /// Force the portable 9×58 path (`true`) or allow IFMA when the CPU has it (`false`).
 pub fn set_force_portable(force: bool) {
     #[cfg(all(
@@ -56,6 +61,15 @@ pub fn set_force_portable(force: bool) {
     {
         let _ = force;
     }
+}
+
+/// Run `f` on the portable path or the IFMA path, holding the process-wide switch.
+pub fn with_path<R>(force_portable: bool, f: impl FnOnce() -> R) -> R {
+    let _guard = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_force_portable(force_portable);
+    let out = f();
+    set_force_portable(false);
+    out
 }
 
 /// Check `s·G − e·P == R` on the currently selected path. Used for `e = 0`.
