@@ -79,6 +79,88 @@ jobs:
       - name: Bench compile
         run: cargo bench --bench crypto_ops --no-run
 
+  test-ifma:
+    name: Test IFMA path
+    runs-on: [self-hosted, Linux, X64, rust]
+    if: |
+      (github.event_name != 'pull_request' || (!contains(github.event.pull_request.title, '[skip ci]') && !contains(github.event.pull_request.title, '[ci skip]') && !contains(github.event.pull_request.title, '[no ci]'))) &&
+      (github.event_name != 'push' ||
+      github.event.head_commit == null ||
+      (!contains(github.event.head_commit.message, '[skip ci]') &&
+       !contains(github.event.head_commit.message, '[ci skip]') &&
+       !contains(github.event.head_commit.message, '[no ci]')))
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust
+        uses: BTCDecoded/rust-ci/install-rust-toolchain@main
+        with:
+          toolchain: "1.91.0"
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Require AVX-512 IFMA
+        run: |
+          echo "runner=$(hostname) rustc=$(rustc --version)"
+          grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -x avx512ifma
+          grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -x avx512f
+          grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -x avx512vl
+
+      - name: Test IFMA
+        env:
+          BLVM_P521_REQUIRE_IFMA: "1"
+        run: cargo test --all-targets -- --nocapture
+
+      - name: Release test IFMA
+        env:
+          BLVM_P521_REQUIRE_IFMA: "1"
+        run: cargo test --release --all-targets -- --nocapture
+
+      - name: Path differential
+        env:
+          BLVM_P521_REQUIRE_IFMA: "1"
+          BLVM_P521_DIFF_LINK: "1"
+          BLVM_P521_DIFF_CASES: "2000"
+        run: cargo test --release --features p521-path-test --test path_differential -- --nocapture --test-threads=1
+
+  test-portable-forced:
+    name: Test portable path
+    runs-on: [self-hosted, Linux, X64, rust]
+    if: |
+      (github.event_name != 'pull_request' || (!contains(github.event.pull_request.title, '[skip ci]') && !contains(github.event.pull_request.title, '[ci skip]') && !contains(github.event.pull_request.title, '[no ci]'))) &&
+      (github.event_name != 'push' ||
+      github.event.head_commit == null ||
+      (!contains(github.event.head_commit.message, '[skip ci]') &&
+       !contains(github.event.head_commit.message, '[ci skip]') &&
+       !contains(github.event.head_commit.message, '[no ci]')))
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust
+        uses: BTCDecoded/rust-ci/install-rust-toolchain@main
+        with:
+          toolchain: "1.91.0"
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test portable forced
+        env:
+          BLVM_P521_FORCE_PORTABLE: "1"
+        run: cargo test --features p521-path-test --all-targets -- --nocapture
+
+      - name: Release test portable forced
+        env:
+          BLVM_P521_FORCE_PORTABLE: "1"
+        run: cargo test --release --features p521-path-test --all-targets -- --nocapture
+
+      - name: Production release ignores force-portable env
+        env:
+          BLVM_P521_FORCE_PORTABLE: "1"
+          BLVM_P521_REQUIRE_IFMA: "1"
+        run: cargo test --release --lib fe44_mul_sqr_match_field_element -- --nocapture
+
   publish:
     name: Release & publish
     needs: test

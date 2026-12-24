@@ -66,6 +66,13 @@ pub mod gpu;
 #[path = "gpu_stub.rs"]
 pub mod gpu;
 
+/// Test, fuzz, and CI helpers for IFMA vs portable dispatch.
+///
+/// Present only with `debug_assertions` or feature `p521-path-test`.
+/// Production release builds omit this module.
+#[cfg(all(feature = "std", any(debug_assertions, feature = "p521-path-test")))]
+pub mod testing;
+
 /// Size of a P-521 field element, coordinate, scalar, packed66 point, or x-only key.
 pub const ELEMENT_SIZE: usize = 66;
 /// Size of a packed66 or x-only public key.

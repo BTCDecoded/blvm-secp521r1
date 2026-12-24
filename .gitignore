@@ -12,3 +12,8 @@ perf.data.old
 flamegraph.svg
 stacks.folded
 Cargo.toml.orig
+fuzz/target/
+fuzz/corpus/
+fuzz/artifacts/
+fuzz/coverage/
+fuzz/Cargo.lock

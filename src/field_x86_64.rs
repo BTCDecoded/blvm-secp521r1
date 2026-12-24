@@ -9,6 +9,11 @@
 //! Also hosts the cached runtime CPUID probe (`has_avx512_ifma`) used by
 //! `ecmult_ifma` to dispatch native `12×44` AVX-512 IFMA verification and
 //! squaring chains while keeping baseline x86-64 binaries 100% portable.
+//!
+//! Test-only force-portable: `BLVM_P521_FORCE_PORTABLE` is read once, and only
+//! when `debug_assertions` or feature `p521-path-test` is on. Release builds
+//! without that feature ignore the env var, so it cannot change consensus
+//! dispatch in production.
 
 #![allow(unsafe_code)]
 
@@ -23,13 +28,70 @@ const LIMB_MASK: u64 = (1u64 << 58) - 1;
 #[cfg(has_stable_avx512)]
 static HAS_AVX512_IFMA: AtomicU8 = AtomicU8::new(0);
 
+/// Test/debug override: 0 = follow env+CPUID, 1 = force portable, 2 = allow IFMA.
+#[cfg(all(has_stable_avx512, any(debug_assertions, feature = "p521-path-test")))]
+static PATH_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+/// Env `BLVM_P521_FORCE_PORTABLE` cached once: 0 = unread, 1 = off, 2 = on.
+#[cfg(all(has_stable_avx512, any(debug_assertions, feature = "p521-path-test")))]
+static ENV_FORCE_PORTABLE: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[cfg_attr(not(has_stable_avx512), allow(dead_code))]
+pub(crate) fn cpu_has_avx512_ifma() -> bool {
+    std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512vl")
+        && std::is_x86_feature_detected!("avx512ifma")
+}
+
+#[cfg(all(has_stable_avx512, any(debug_assertions, feature = "p521-path-test")))]
+fn env_force_portable() -> bool {
+    let cached = ENV_FORCE_PORTABLE.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached == 2;
+    }
+    let on = match std::env::var("BLVM_P521_FORCE_PORTABLE") {
+        Ok(v) => {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+        }
+        Err(_) => false,
+    };
+    ENV_FORCE_PORTABLE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+#[cfg(all(has_stable_avx512, any(debug_assertions, feature = "p521-path-test")))]
+fn force_portable() -> bool {
+    match PATH_OVERRIDE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => env_force_portable(),
+    }
+}
+
+#[cfg(all(
+    has_stable_avx512,
+    not(any(debug_assertions, feature = "p521-path-test"))
+))]
+fn force_portable() -> bool {
+    false
+}
+
+/// In-process path switch for differential tests and fuzzing.
+///
+/// Compiled only with `debug_assertions` or feature `p521-path-test`.
+#[cfg(all(has_stable_avx512, any(debug_assertions, feature = "p521-path-test")))]
+pub(crate) fn set_force_portable(force: bool) {
+    PATH_OVERRIDE.store(if force { 1 } else { 2 }, Ordering::Relaxed);
+    HAS_AVX512_IFMA.store(0, Ordering::Relaxed);
+}
+
 #[cfg(has_stable_avx512)]
 #[cold]
 #[inline(never)]
 fn detect_avx512_ifma() -> bool {
-    let ok = std::is_x86_feature_detected!("avx512f")
-        && std::is_x86_feature_detected!("avx512vl")
-        && std::is_x86_feature_detected!("avx512ifma");
+    let ok = !force_portable() && cpu_has_avx512_ifma();
     HAS_AVX512_IFMA.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
     ok
 }

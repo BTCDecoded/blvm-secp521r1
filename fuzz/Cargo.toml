@@ -1,0 +1,40 @@
+[package]
+name = "blvm-secp521r1-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+blvm-secp521r1 = { path = "..", features = ["p521-path-test"] }
+libfuzzer-sys = "0.4"
+
+[build-dependencies]
+
+[profile.release]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[[bin]]
+name = "hashstone_verify"
+path = "fuzz_targets/hashstone_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "delving_verify"
+path = "fuzz_targets/delving_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "verify_batch"
+path = "fuzz_targets/verify_batch.rs"
+test = false
+doc = false
+bench = false
