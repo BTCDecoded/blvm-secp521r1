@@ -1968,10 +1968,27 @@ unsafe fn ecmult_multi_ifma(g_scalar: &Scalar, scalars: &[Scalar], points: &[Aff
 mod tests {
     use super::*;
     use crate::field_x86_64::has_avx512_ifma;
+    use std::eprintln;
+
+    fn require_ifma(test: &str) -> bool {
+        if has_avx512_ifma() {
+            return true;
+        }
+        let reason = if crate::field_x86_64::cpu_has_avx512_ifma() {
+            "AVX-512 IFMA path forced off"
+        } else {
+            "CPU lacks avx512ifma"
+        };
+        eprintln!("skipped {test}: {reason}");
+        if std::env::var("BLVM_P521_REQUIRE_IFMA").ok().as_deref() == Some("1") {
+            panic!("{test} required IFMA ({reason})");
+        }
+        false
+    }
 
     #[test]
     fn fe44_mul_sqr_match_field_element() {
-        if !has_avx512_ifma() {
+        if !require_ifma("fe44_mul_sqr_match_field_element") {
             return;
         }
         let mut s = 0x9e37_79b9_7f4a_7c15u64;
@@ -2009,7 +2026,7 @@ mod tests {
 
     #[test]
     fn sqr_n_and_2x_match_baseline() {
-        if !has_avx512_ifma() {
+        if !require_ifma("sqr_n_and_2x_match_baseline") {
             return;
         }
         let g = crate::group::generator();

@@ -9,7 +9,7 @@ repository = "https://github.com/BTCDecoded/blvm-secp521r1"
 keywords = ["secp521r1", "p521", "schnorr", "bitcoin", "cryptography"]
 categories = ["cryptography", "algorithms", "no-std"]
 rust-version = "1.85"
-exclude = ["tests/data/__pycache__/**", "**/*.pyc", "Cargo.toml.orig"]
+exclude = ["tests/data/__pycache__/**", "**/*.pyc", "Cargo.toml.orig", "fuzz/**"]
 
 [features]
 default = ["std"]
@@ -20,6 +20,10 @@ std = ["alloc", "sha2/std", "sha3/std", "dep:libloading", "dep:miniz_oxide"]
 # present. Kept so older `--features gpu` command lines still parse.
 # Runtime opt-out: BLVM_P521_GPU=0. Threshold BLVM_P521_GPU_BATCH_MIN (default 1536).
 gpu = []
+# Test, fuzz, and CI only. Honors BLVM_P521_FORCE_PORTABLE and exposes
+# `testing::set_force_portable`. Release builds without this feature ignore
+# the env var, so production consensus dispatch stays CPUID-only.
+p521-path-test = ["std"]
 
 [lib]
 name = "blvm_secp521r1"
@@ -39,6 +43,11 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 proptest = "1.4"
 criterion = { version = "0.5", features = ["html_reports"] }
+
+[[test]]
+name = "path_differential"
+path = "tests/path_differential.rs"
+required-features = ["p521-path-test"]
 
 [[bench]]
 name = "crypto_ops"
